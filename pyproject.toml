@@ -1,0 +1,24 @@
+[project]
+name = "sound-dairy"
+version = "0.1.0"
+description = "音声ファイルをローカル（オフライン）で文字起こしする CLI ツール"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "faster-whisper>=1.0.0",
+    # PyAV 19 で av.open() の引数が変わり faster-whisper の音声デコードが壊れるため固定
+    "av>=11,<19",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+sound-dairy = "sound_dairy.cli:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
