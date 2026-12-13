@@ -1,171 +1,394 @@
-"""コマンドラインエントリポイント。"""
+"""試作・検証用のコマンドライン。画面アプリ（C#）からは `sound-dairy serve` を使う。"""
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
-import time
+import threading
 from pathlib import Path
-from typing import Iterable, List
+from typing import List, Optional
 
-from .writers import WRITERS, Segment
-
-AUDIO_EXTS = {
-    ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus",
-    ".wma", ".webm", ".mp4", ".mov", ".mkv",
-}
+from .settings import DIRECTION_LABELS, DIRECTIONS, Settings, app_root
 
 
-def collect_inputs(paths: Iterable[str]) -> List[Path]:
-    """ファイル・ディレクトリ指定から音声ファイル一覧を作る。"""
-    files: List[Path] = []
-    for p in map(Path, paths):
-        if p.is_dir():
-            files.extend(
-                sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in AUDIO_EXTS)
-            )
-        elif p.is_file():
-            files.append(p)
-        else:
-            print(f"警告: 見つかりません: {p}", file=sys.stderr)
-    return files
+class ConsolePrinter:
+    """エンジンのイベントを端末に表示する。"""
+
+    def __init__(self, quiet: bool = False):
+        self.quiet = quiet
+        self.tty = sys.stderr.isatty()
+        self._lock = threading.Lock()
+        self._progress = False
+
+    def _out(self, text: str) -> None:
+        with self._lock:
+            if self._progress:
+                sys.stderr.write("\n")
+                self._progress = False
+            print(text, file=sys.stderr, flush=True)
+
+    def __call__(self, ev: dict) -> None:
+        t = ev.get("type")
+        if t == "progress":
+            if self.quiet:
+                return
+            from .output import fmt_pos
+
+            line = f"\r  処理中 {fmt_pos(ev['position'])} / {fmt_pos(ev['duration'])}（{ev['percent']:.1f}%）"
+            with self._lock:
+                sys.stderr.write(line if self.tty else line.strip() + "\n")
+                sys.stderr.flush()
+                self._progress = self.tty
+        elif t == "interim":
+            if self.tty and not self.quiet:
+                self._out(f"  （認識中）[{ev['time']}] {ev['source_label']}　{ev['text']}")
+        elif t == "final":
+            mark = "［言語要確認］" if ev.get("language_uncertain") else ""
+            self._out(f"[{ev['time']}] {ev['source_label']}　{mark}{ev['text']}")
+        elif t == "translation":
+            if ev.get("provisional"):
+                if self.tty and not self.quiet:
+                    self._out(f"  （暫定訳）{ev['text']}")
+            else:
+                self._out(f"　→ {ev['text']}")
+        elif t == "translation_failed":
+            self._out(f"　→ （翻訳失敗・再試行）{ev['message']}")
+        elif t == "section_closed":
+            if not self.quiet:
+                self._out(f"■ 区間 {ev['section']:02d} を保存しました（{ev['status'] or '発話なし'}）")
+        elif t == "summary_done":
+            if not self.quiet:
+                self._out(f"■ 区間 {ev['section']:02d} の要約を保存しました: {ev['path']}")
+        elif t == "summary_failed":
+            self._out(f"■ 区間 {ev['section']:02d} の要約に失敗しました（本文は保存済み）: {ev['error']}")
+        elif t in ("summary_held", "delay", "state", "file_held", "file_resumed", "file_queued",
+                   "status", "recovered", "input_restored"):
+            if not self.quiet:
+                msg = ev.get("status") or ev.get("state") or ev.get("message") or ev.get("reason") or t
+                if t == "recovered":
+                    msg = f"異常終了した記録を復旧しました: {ev['record_id'][:8]}"
+                if t == "summary_held":
+                    msg = f"要約を保留中（{ev.get('reason', '')}）"
+                self._out(f"・{msg}")
+        elif t == "error":
+            self._out(f"エラー: {ev.get('message')}")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
-        prog="sound-dairy",
-        description="音声ファイルをローカルで文字起こしします (faster-whisper)。",
-    )
-    ap.add_argument("inputs", nargs="+", help="音声ファイルまたはディレクトリ")
-    ap.add_argument("-m", "--model", default="small",
-                    help="モデル名 (tiny/base/small/medium/large-v3/large-v3-turbo) "
-                         "またはローカルのモデルディレクトリ。既定: small")
-    ap.add_argument("-l", "--language", default=None,
-                    help="言語コード (例: ja, en)。省略時は自動判定")
-    ap.add_argument("-f", "--format", default="txt",
-                    help=f"出力形式。カンマ区切りで複数可 ({','.join(WRITERS)}, all)。既定: txt")
-    ap.add_argument("-o", "--output-dir", default=None,
-                    help="出力先ディレクトリ。省略時は音声ファイルと同じ場所")
-    ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
-                    help="推論デバイス。既定: auto")
-    ap.add_argument("--compute-type", default="default",
-                    help="量子化タイプ (int8, float16, int8_float16 など)。既定: default")
-    ap.add_argument("--beam-size", type=int, default=5, help="ビームサイズ。既定: 5")
-    ap.add_argument("--no-vad", action="store_true",
-                    help="VAD (無音区間の除去) を無効にする")
-    ap.add_argument("--initial-prompt", default=None,
-                    help="固有名詞や文体のヒントとして与えるテキスト")
-    ap.add_argument("--model-dir", default=None,
-                    help="モデルのダウンロード/キャッシュ先")
-    ap.add_argument("--local-only", action="store_true",
-                    help="ネットワークに一切接続せず、キャッシュ済みモデルのみ使う")
-    ap.add_argument("--overwrite", action="store_true",
-                    help="既存の出力ファイルを上書きする")
-    ap.add_argument("-q", "--quiet", action="store_true", help="進捗表示を抑制する")
+    ap = argparse.ArgumentParser(prog="sound-dairy", description="端末内で完結する日英の文字起こし・翻訳・要約")
+    ap.add_argument("--home", help="データの保存場所（既定: %%LOCALAPPDATA%%\\LocalTranscript）")
+    ap.add_argument("-q", "--quiet", action="store_true", help="進捗表示を抑える")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p, direction_flags):
+        p.add_argument("-n", "--name", help="記録名（既定: 日時またはファイル名）")
+        p.add_argument("-i", "--interval", type=int, help="区切り間隔（分, 1～240。既定: 60）")
+        p.add_argument("-o", "--output", help="保存先（既定: <データ>\\Records）")
+        for flag, help_ in direction_flags:
+            p.add_argument(flag, choices=DIRECTIONS, help=help_)
+
+    p = sub.add_parser("file", help="録音済みファイルを文字起こし・翻訳・要約する")
+    p.add_argument("path")
+    common(p, [("--direction", "翻訳方向（auto/ja-en/en-ja/off/off-ja/off-en）")])
+    p.add_argument("--no-wait-summary", action="store_true", help="要約の完了を待たずに終了する")
+
+    p = sub.add_parser("live", help="マイク・PC再生音をリアルタイムに記録する（試作）")
+    p.add_argument("-m", "--mode", choices=["mic", "pc", "both"], default="both",
+                   help="mic=マイクのみ / pc=PC再生音のみ / both=両方（既定）")
+    common(p, [("--mic-direction", "マイクの翻訳方向"), ("--pc-direction", "PC音声の翻訳方向")])
+    p.add_argument("--mic-device")
+    p.add_argument("--pc-device")
+
+    p = sub.add_parser("history", help="記録の一覧（記録名・本文で検索）")
+    p.add_argument("-s", "--search")
+    p = sub.add_parser("show", help="記録の区間・保存状態を表示")
+    p.add_argument("record")
+    p = sub.add_parser("export", help="記録のファイルを出力し直す")
+    p.add_argument("record")
+    p = sub.add_parser("summarize", help="失敗・未作成の要約を再実行（--section で区間指定）")
+    p.add_argument("record")
+    p.add_argument("--section", type=int)
+    p = sub.add_parser("retranslate", help="発話の言語・原文を直して再翻訳する")
+    p.add_argument("utterance")
+    p.add_argument("--lang", choices=["ja", "en"])
+    p.add_argument("--text")
+    p = sub.add_parser("delete", help="記録を削除する（入力元の録音ファイルは消さない）")
+    p.add_argument("record")
+    p.add_argument("-y", "--yes", action="store_true")
+    p = sub.add_parser("models", help="モデルの導入状況を表示・初回取得する")
+    p.add_argument("--download", nargs="*", metavar="KEY", help="取得するモデル（asr ja-en en-ja summary。省略で全部）")
+    sub.add_parser("devices", help="入力機器の一覧（試作）")
+    p = sub.add_parser("config", help="設定の表示・変更（例: interval_min=30 vad.start_threshold=0.5）")
+    p.add_argument("assign", nargs="*")
+    sub.add_parser("serve", help="画面アプリ用の処理プロセスとして起動（標準入出力の JSON Lines）")
     return ap
 
 
-def parse_formats(spec: str) -> List[str]:
-    fmts = [f.strip().lower() for f in spec.split(",") if f.strip()]
-    if "all" in fmts:
-        return list(WRITERS)
-    bad = [f for f in fmts if f not in WRITERS]
-    if bad:
-        raise SystemExit(f"未対応の出力形式: {', '.join(bad)}")
-    return fmts
+def load_settings(args) -> Settings:
+    s = Settings.load()
+    if getattr(args, "interval", None):
+        s.interval_min = args.interval
+    if getattr(args, "output", None):
+        s.records_dir = args.output
+    for flag in ("direction", "mic_direction", "pc_direction"):
+        v = getattr(args, flag, None)
+        if v:
+            setattr(s, "file_direction" if flag == "direction" else flag, v)
+    s.validate()
+    return s
 
 
-def main(argv: List[str] | None = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    formats = parse_formats(args.format)
-    files = collect_inputs(args.inputs)
-    if not files:
-        print("文字起こし対象のファイルがありません。", file=sys.stderr)
-        return 1
+    if args.home:
+        os.environ["SOUND_DAIRY_HOME"] = args.home
+    if args.cmd != "models" or args.download is None:
+        from .engine import offline_mode
 
-    out_dir = Path(args.output_dir) if args.output_dir else None
-    if out_dir:
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-    def outputs_for(f: Path) -> dict:
-        base = (out_dir or f.parent) / f.stem
-        return {fmt: base.with_suffix(f".{fmt}") for fmt in formats}
-
-    todo = []
-    for f in files:
-        outs = outputs_for(f)
-        if not args.overwrite and all(p.exists() for p in outs.values()):
-            if not args.quiet:
-                print(f"スキップ (出力済み): {f}", file=sys.stderr)
-            continue
-        todo.append((f, outs))
-    if not todo:
-        return 0
-
-    # 重い import はここで行う (--help を速くするため)
-    from faster_whisper import WhisperModel
-
-    if not args.quiet:
-        print(f"モデル読み込み中: {args.model} ({args.device})", file=sys.stderr)
+        offline_mode()
     try:
-        model = WhisperModel(
-            args.model,
-            device=args.device,
-            compute_type=args.compute_type,
-            download_root=args.model_dir,
-            local_files_only=args.local_only,
-        )
-    except Exception as e:  # noqa: BLE001
-        print(
-            f"エラー: モデル '{args.model}' を読み込めませんでした: {e}\n"
-            "初回はモデルのダウンロード (huggingface.co) にネットワーク接続が必要です。"
-            "オフライン環境では事前にダウンロードしたモデルのディレクトリを -m に指定してください。",
-            file=sys.stderr,
-        )
+        return COMMANDS[args.cmd](args)
+    except KeyboardInterrupt:
+        return 130
+    except (RuntimeError, ValueError, KeyError, FileNotFoundError) as e:
+        print(f"エラー: {e}", file=sys.stderr)
         return 2
 
-    failed = 0
-    for f, outs in todo:
-        if not args.quiet:
-            print(f"\n▶ {f}", file=sys.stderr)
-        t0 = time.time()
+
+def _engine(args, **kw):
+    from .engine import Engine
+
+    return Engine(load_settings(args), emit=ConsolePrinter(args.quiet), **kw)
+
+
+def cmd_file(args) -> int:
+    from .audio_io import UnsupportedAudio
+
+    engine = _engine(args)
+    try:
         try:
-            seg_iter, info = model.transcribe(
-                str(f),
-                language=args.language,
-                beam_size=args.beam_size,
-                vad_filter=not args.no_vad,
-                initial_prompt=args.initial_prompt,
-            )
-            segments: List[Segment] = []
-            for s in seg_iter:
-                segments.append(Segment(start=s.start, end=s.end, text=s.text))
-                if not args.quiet:
-                    pct = min(100.0, s.end / info.duration * 100) if info.duration else 0
-                    print(f"  [{pct:5.1f}%] {s.text.strip()}", file=sys.stderr)
-        except Exception as e:  # noqa: BLE001
-            print(f"エラー: {f}: {e}", file=sys.stderr)
-            failed += 1
-            continue
-
-        meta = {
-            "source": str(f),
-            "model": args.model,
-            "language": info.language,
-            "language_probability": round(info.language_probability, 4),
-            "duration": round(info.duration, 3),
-        }
-        for fmt, path in outs.items():
-            path.write_text(WRITERS[fmt](segments, meta), encoding="utf-8")
-            if not args.quiet:
-                print(f"  → {path}", file=sys.stderr)
+            info = engine.check_file(args.path)
+        except UnsupportedAudio as e:
+            print(f"エラー: {e}", file=sys.stderr)
+            return 2
         if not args.quiet:
-            el = time.time() - t0
-            print(f"  完了: 言語={info.language} 長さ={info.duration:.1f}s 処理={el:.1f}s",
+            from .output import fmt_pos
+
+            s = engine.settings
+            print(f"録音時間 {fmt_pos(info.duration)}　翻訳 {DIRECTION_LABELS[s.file_direction]}　"
+                  f"区切り {s.interval_min}分　保存先 {s.records_path()}", file=sys.stderr)
+        engine.check_models([engine.settings.file_direction])
+        result_box = {}
+
+        def run():
+            result_box["r"] = engine.add_file(args.path, args.name, wait=True)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        try:
+            while t.is_alive():
+                t.join(0.2)
+        except KeyboardInterrupt:
+            print("\nキャンセルしています（確定分は保存します）…", file=sys.stderr)
+            engine.cancel_file()
+            t.join()
+        r = result_box.get("r") or {}
+        if r.get("message"):
+            print(r["message"], file=sys.stderr)
+        if r.get("utterances") and not args.no_wait_summary and not engine.summaries.held:
+            print("要約を作成しています（本文は保存済み）…", file=sys.stderr)
+            engine.summaries.wait_idle()
+        print(r.get("folder", ""))
+        return 0 if r.get("status") == "completed" else 1
+    finally:
+        engine.close()
+
+
+def cmd_live(args) -> int:
+    from .capture import CaptureThread
+    from .live import MODE_LABELS, MODES
+
+    engine = _engine(args)
+    s = engine.settings
+    session = None
+    captures = {}
+    try:
+        print(f"入力モード: {MODE_LABELS[args.mode]}　区切り {s.interval_min}分", file=sys.stderr)
+        if args.mode in ("pc", "both"):
+            print("注意: PC再生音は出力機器単位で取得します（通知や別アプリの音も含まれます）。"
+                  "マイクは会議アプリのミュートとは独立して動作します。", file=sys.stderr)
+        if args.mode == "both":
+            print("同時入力ではヘッドセットを推奨します（スピーカーの音がマイクに回り込むと二重に残ります）。",
                   file=sys.stderr)
+        input("Enter で開始します（開始するまでマイクにはアクセスしません）")
+        session = engine.start_live(args.mode, args.name)
 
-    return 1 if failed else 0
+        def on_audio(src, data):
+            session.feed(src, data)
 
+        def on_error(src, msg):
+            session.input_lost(src, msg)
+
+        def open_inputs():
+            for src in MODES[args.mode]:
+                dev = args.mic_device or s.mic_device if src == "mic" else args.pc_device or s.pc_device
+                c = CaptureThread(src, dev, on_audio, on_error)
+                captures[src] = c
+                c.start()
+                print(f"・{'マイク' if src == 'mic' else 'PC音声'}: {c.name}", file=sys.stderr)
+
+        def close_inputs():
+            for c in captures.values():
+                c.stop()
+            captures.clear()
+
+        open_inputs()
+        print("操作: p=一時停止/再開  m=マイクのミュート切替  c=PC音声のミュート切替  q=停止", file=sys.stderr)
+        while True:
+            cmd = input().strip().lower()
+            if cmd == "q":
+                break
+            if cmd == "p":
+                if session.state == "listening":
+                    session.pause()
+                    close_inputs()  # 一時停止中は入力を解放する
+                else:
+                    session.resume()
+                    open_inputs()
+            elif cmd in ("m", "c"):
+                src = "mic" if cmd == "m" else "pc"
+                if src in session.muted:
+                    session.mute(src, not session.muted[src])
+        close_inputs()
+        info = engine.stop_live()
+        print(f"保存先: {info['folder']}（確定 {info['utterances']} 件、区間 {info['sections']}、"
+              f"翻訳未完了 {info['untranslated']} 件）", file=sys.stderr)
+        if info["utterances"]:
+            print("要約を作成しています…", file=sys.stderr)
+            engine.summaries.wait_idle()
+        return 0
+    except (KeyboardInterrupt, EOFError):
+        for c in captures.values():
+            c.stop()
+        if session and session.state != "stopped":
+            engine.stop_live()
+        return 0
+    finally:
+        engine.close()
+
+
+def cmd_history(args) -> int:
+    engine = _engine(args, start_summaries=False)
+    for r in engine.store.records(args.search):
+        print(f"{r.id[:8]}  {r.created_at}  {r.kind:4}  {r.status:11}  {r.name}")
+    engine.close()
+    return 0
+
+
+def cmd_show(args) -> int:
+    engine = _engine(args, start_summaries=False)
+    r = engine.store.record(args.record)
+    print(f"{r.name}（{r.kind}, {r.status}）\n保存先: {r.folder}")
+    if r.message:
+        print(r.message)
+    for s in engine.store.sections(r.id):
+        n = len(engine.store.utterances(r.id, s["idx"]))
+        print(f"  区間 {s['idx']:02d}  {engine.writer.section_range(r, s['t_start'], s['t_end'])}  "
+              f"発話 {n}  要約 {s['summary_status']}  {s['note'] or ''} {s['summary_error'] or ''}")
+    engine.close()
+    return 0
+
+
+def cmd_export(args) -> int:
+    engine = _engine(args, start_summaries=False)
+    for p in engine.export(args.record):
+        print(p)
+    engine.close()
+    return 0
+
+
+def cmd_summarize(args) -> int:
+    engine = _engine(args)
+    n = engine.rerun_summary(args.record, args.section)
+    print(f"{n} 区間の要約を再実行します", file=sys.stderr)
+    engine.summaries.wait_idle()
+    engine.close()
+    return 0
+
+
+def cmd_retranslate(args) -> int:
+    engine = _engine(args, start_summaries=False)
+    engine.retranslate(args.utterance, args.lang, args.text)
+    engine.close()
+    return 0
+
+
+def cmd_delete(args) -> int:
+    engine = _engine(args, start_summaries=False)
+    files = engine.delete_preview(args.record)
+    print("次の生成ファイルを削除します（入力元の録音ファイルは削除しません）:")
+    for f in files:
+        print(f"  {f}")
+    if not args.yes and input("削除しますか？ [y/N] ").strip().lower() != "y":
+        engine.close()
+        return 1
+    engine.delete(args.record)
+    engine.close()
+    return 0
+
+
+def cmd_models(args) -> int:
+    from .models import download, is_installed, model_path, model_specs
+
+    s = Settings.load()
+    specs = model_specs(s)
+    if args.download is not None:
+        keys = args.download or [m.key for m in specs]
+        for m in specs:
+            if m.key in keys:
+                download(s, m)
+    print(f"モデルの保存先: {s.models_path()}")
+    for m in specs:
+        mark = "導入済み" if is_installed(s, m) else "未導入"
+        print(f"  [{mark}] {m.key:8} {m.purpose:8} {m.size:18} 配布元 {m.repo}\n           → {model_path(s, m)}")
+    return 0
+
+
+def cmd_devices(args) -> int:
+    from .capture import list_devices
+
+    d = list_devices()
+    print("マイク:\n  " + "\n  ".join(d["mic"]))
+    print("出力機器（PC再生音）:\n  " + "\n  ".join(d["pc"]))
+    return 0
+
+
+def cmd_config(args) -> int:
+    from dataclasses import asdict
+    import json
+
+    s = Settings.load()
+    for a in args.assign:
+        k, _, v = a.partition("=")
+        s.set_value(k.strip(), v.strip())
+    if args.assign:
+        print(f"保存しました: {s.save()}", file=sys.stderr)
+    print(json.dumps(asdict(s), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_serve(args) -> int:
+    from .engine import Engine, serve
+
+    return serve(lambda emit: Engine(load_settings(args), emit=emit))
+
+
+COMMANDS = {
+    "file": cmd_file, "live": cmd_live, "history": cmd_history, "show": cmd_show, "export": cmd_export,
+    "summarize": cmd_summarize, "retranslate": cmd_retranslate, "delete": cmd_delete,
+    "models": cmd_models, "devices": cmd_devices, "config": cmd_config, "serve": cmd_serve,
+}
 
 if __name__ == "__main__":
     sys.exit(main())

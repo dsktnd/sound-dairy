@@ -1,0 +1,430 @@
+"""処理エンジン全体の制御。
+
+- 内部履歴・出力・要約の待ち行列をまとめて持つ。
+- 起動時に異常終了した記録を復旧し、未完了の要約を自動で再開する（DEV-02）。
+- ライブ中に追加されたファイルは待機列に入れ、ファイル処理中にライブを始めたらファイル側を保留する（UI-03）。
+- C# アプリからは serve()（標準入出力の JSON Lines）で操作する。
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import threading
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+import numpy as np
+
+from .audio_io import AudioInfo, probe
+from .filejob import FileJob
+from .live import MODES, LiveSession
+from .output import RecordWriter, record_folder_name
+from .pipeline import RecordPipeline, TranslateJob, last_section_index
+from .settings import Settings, app_root, other_language
+from .store import Store
+from .summarize import LlamaCppLLM, SummaryService
+
+
+def offline_mode() -> None:
+    """通常利用時はネットワークに接続しない（F-05, T10）。"""
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+
+
+class Engine:
+    def __init__(
+        self,
+        settings: Settings,
+        emit: Callable[[dict], None] = lambda e: None,
+        root: Optional[Path] = None,
+        asr_factory: Optional[Callable[[], object]] = None,
+        translator_factory: Optional[Callable[[], object]] = None,
+        llm_factory: Optional[Callable[[], object]] = None,
+        vad_factory: Optional[Callable[[], object]] = None,
+        start_summaries: bool = True,
+    ):
+        settings.validate()
+        self.settings = settings
+        self.emit = emit
+        self.root = Path(root) if root else app_root()
+        self.store = Store(self.root / "history.sqlite3")
+        self.writer = RecordWriter(self.store)
+        self._asr_factory = asr_factory or self._default_asr
+        self._translator_factory = translator_factory or self._default_translator
+        self._vad_factory = vad_factory or self._default_vad
+        self._asr = None
+        self._translator = None
+        self._model_lock = threading.Lock()
+        self._llm_is_default = llm_factory is None
+        self.summaries = SummaryService(self.store, self.writer, llm_factory or self._default_llm, emit)
+        self.live: Optional[LiveSession] = None
+        self.file_job: Optional[FileJob] = None
+        self._file_thread: Optional[threading.Thread] = None
+        self._file_queue: List[dict] = []
+        self._lock = threading.RLock()
+        self.recovered = self.recover()
+        if start_summaries:
+            self.summaries.start()
+
+    # --- モデル ---
+    def _default_asr(self):
+        from .asr import WhisperAsr
+        from .models import whisper_model_arg
+
+        s = self.settings
+        return WhisperAsr(whisper_model_arg(s), compute_type=s.whisper_compute_type, cpu_threads=s.cpu_threads)
+
+    def _default_translator(self):
+        from .translate import OpusMtTranslator
+
+        s = self.settings
+        return OpusMtTranslator({("ja", "en"): s.resolve_model(s.mt_ja_en),
+                                 ("en", "ja"): s.resolve_model(s.mt_en_ja)}, threads=s.cpu_threads)
+
+    def _default_llm(self):
+        s = self.settings
+        return LlamaCppLLM(s.resolve_model(s.llm_model), n_ctx=s.llm_ctx, n_threads=s.llm_threads)
+
+    def _default_vad(self):
+        from .vad import SileroVad
+
+        return SileroVad()
+
+    @property
+    def asr(self):
+        with self._model_lock:
+            if self._asr is None:
+                self.emit({"type": "status", "message": "文字起こしモデルを読み込み中"})
+                try:
+                    self._asr = self._asr_factory()
+                except Exception as e:  # noqa: BLE001
+                    raise RuntimeError(
+                        "文字起こしモデルを読み込めません。初回は `sound-dairy models --download` で"
+                        f"モデルを準備してください（{type(e).__name__}）"
+                    ) from e
+            return self._asr
+
+    def check_models(self, directions) -> None:
+        """「開始」時の確認。必要なモデルがなければ入力を開く前に止める。"""
+        from .settings import parse_direction
+
+        _ = self.asr
+        tr = self.translator
+        if hasattr(tr, "model_dirs") and any(parse_direction(d)[1] for d in directions):
+            missing = [str(p) for p in tr.model_dirs.values() if not (Path(p) / "model.bin").exists()]
+            if missing:
+                raise RuntimeError("翻訳モデルがありません（翻訳オフなら不要）。`sound-dairy models --download` "
+                                   "で準備してください: " + ", ".join(missing))
+        if not self.settings.resolve_model(self.settings.llm_model).exists() and self._llm_is_default:
+            self.emit({"type": "status", "message": "要約モデルが未導入のため、要約は作成されません（本文は保存します）"})
+
+    @property
+    def translator(self):
+        with self._model_lock:
+            if self._translator is None:
+                self._translator = self._translator_factory()
+            return self._translator
+
+    # --- 記録 ---
+    def _new_record(self, name: Optional[str], kind: str, extra: dict, source_path=None):
+        now = datetime.now()
+        rid = uuid.uuid4().hex
+        folder = self.settings.records_path() / record_folder_name(now, rid)
+        folder.mkdir(parents=True, exist_ok=True)
+        return self.store.create_record(
+            record_id=rid, name=name or f"{now:%Y-%m-%d %H:%M} の記録", kind=kind, folder=folder,
+            interval_sec=self.settings.interval_sec, settings=extra, source_path=source_path,
+            status="running" if kind == "live" else "processing",
+            created_at=now.isoformat(timespec="seconds"),
+        )
+
+    def _pipeline(self, record, directions: Dict[str, str]) -> RecordPipeline:
+        return RecordPipeline(
+            store=self.store, writer=self.writer, record=record, asr=self.asr,
+            translator=self.translator, directions=directions, emit=self.emit,
+            on_summary_queued=self.summaries.kick,
+            interim_translate_sec=self.settings.translation_interim_sec,
+        )
+
+    # --- ライブ ---
+    def start_live(self, mode: str = "both", name: Optional[str] = None,
+                   directions: Optional[Dict[str, str]] = None, ticker: bool = True,
+                   clock=None) -> LiveSession:
+        with self._lock:
+            if self.live and self.live.state != "stopped":
+                raise RuntimeError("ライブ記録は既に実行中です")
+            if mode not in MODES:
+                raise ValueError(f"入力モードは {', '.join(MODES)} のいずれかです")
+            s = self.settings
+            dirs = {"mic": s.mic_direction, "pc": s.pc_direction}
+            dirs.update(directions or {})
+            sources = MODES[mode]
+            dirs = {k: v for k, v in dirs.items() if k in sources}
+            # モデルの確認を先に行い、失敗したら入力を開かない
+            self.check_models(dirs.values())
+            if self.file_job and self._file_thread and self._file_thread.is_alive():
+                self.file_job.hold()
+            rec = self._new_record(name, "live", {"mode": mode, "directions": dirs})
+            session = LiveSession(
+                self._pipeline(rec, dirs), sources, self._vad_factory, s.vad, clock=clock,
+                on_summary_hold=self.summaries.hold, ticker=ticker,
+            )
+            self.live = session
+            session.start()
+            return session
+
+    def stop_live(self) -> dict:
+        with self._lock:
+            if not self.live:
+                raise RuntimeError("ライブ記録は実行されていません")
+            info = self.live.stop()
+            if self.file_job:
+                self.file_job.resume()
+            self._start_next_file()
+            return info
+
+    # --- ファイル ---
+    def check_file(self, path: str) -> AudioInfo:
+        return probe(Path(path))
+
+    def add_file(self, path: str, name: Optional[str] = None, direction: Optional[str] = None,
+                 wait: bool = False) -> Optional[dict]:
+        info = probe(Path(path))  # 対応外・破損はここで理由を返す（元ファイルは変更しない）
+        req = {"info": info, "name": name, "direction": direction or self.settings.file_direction}
+        self.check_models([req["direction"]])
+        with self._lock:
+            busy_live = self.live is not None and self.live.state not in ("stopped",)
+            busy_file = self._file_thread is not None and self._file_thread.is_alive()
+            if busy_live or busy_file:
+                self._file_queue.append(req)
+                self.emit({"type": "file_queued", "path": str(info.path),
+                           "status": "ライブ終了後に処理" if busy_live else "待機中"})
+                return None
+            return self._run_file(req, wait)
+
+    def _run_file(self, req: dict, wait: bool) -> Optional[dict]:
+        info: AudioInfo = req["info"]
+        rec = self._new_record(req["name"] or info.path.stem, "file", {"direction": req["direction"]},
+                               source_path=str(info.path.resolve()))
+        job = FileJob(self._pipeline(rec, {"file": req["direction"]}), info, self._vad_factory(), self.settings.vad)
+        self.file_job = job
+
+        def run():
+            job.run()
+            with self._lock:
+                self.file_job = None
+            self._start_next_file()
+
+        if wait:
+            run()
+            return job.result
+        self._file_thread = threading.Thread(target=run, name="file", daemon=True)
+        self._file_thread.start()
+        return None
+
+    def _start_next_file(self) -> None:
+        with self._lock:
+            if self.live and self.live.state != "stopped":
+                return
+            if self._file_thread and self._file_thread.is_alive() and self.file_job:
+                return
+            if self._file_queue:
+                self._run_file(self._file_queue.pop(0), wait=False)
+
+    def cancel_file(self) -> None:
+        if self.file_job:
+            self.file_job.cancel()
+
+    def wait_file(self, timeout: Optional[float] = None) -> None:
+        while True:
+            t = self._file_thread
+            if t is None or not t.is_alive():
+                if not self._file_queue:
+                    return
+                self._start_next_file()
+                continue
+            t.join(timeout)
+
+    # --- 履歴の操作 ---
+    def retranslate(self, utterance_id: str, language: Optional[str] = None, text: Optional[str] = None) -> str:
+        """言語の修正・原文の修正後に、その文から再翻訳する（TR-01, T05）。"""
+        u = self.store.utterance(utterance_id)
+        lang = language or u["language"]
+        new_text = text if text is not None else u["text"]
+        self.store.update_utterance(u["id"], language=lang, text=new_text, lang_uncertain=0)
+        rec = self.store.record(u["record_id"])
+        tgt = other_language(lang)
+        p = self._pipeline(rec, {})
+        p.next_section = 10**9  # 閉じた区間として出力し直す
+        job = TranslateJob(u["id"], u["source"], new_text, lang, tgt, 10**6, True, rec.id, u["section"])
+        if not p.translate(job):
+            raise RuntimeError("翻訳に失敗しました")
+        self.writer.write_full(rec.id)
+        return self.store.utterance(u["id"])["id"]
+
+    def rerun_summary(self, record_id: str, section: Optional[int] = None) -> int:
+        """失敗・未作成の要約だけを（または指定区間を）再実行の待ち行列に入れる。"""
+        rec = self.store.record(record_id)
+        n = 0
+        for s in self.store.sections(rec.id):
+            if section is not None and s["idx"] != section:
+                continue
+            if section is None and s["summary_status"] in ("done", "pending", "running", "none"):
+                continue
+            if not self.store.utterances(rec.id, s["idx"]):
+                continue
+            self.store.set_summary(rec.id, s["idx"], "pending")
+            n += 1
+        self.summaries.kick()
+        return n
+
+    def export(self, record_id: str) -> List[Path]:
+        return self.writer.rewrite_all(self.store.record(record_id).id)
+
+    def delete_preview(self, record_id: str) -> List[Path]:
+        """削除前に対象の生成ファイルを表示する。入力元の録音ファイルは対象外。"""
+        return self.writer.files_for(self.store.record(record_id))
+
+    def delete(self, record_id: str) -> List[Path]:
+        rec = self.store.record(record_id)
+        files = self.writer.files_for(rec)
+        for f in files:
+            f.unlink(missing_ok=True)
+        try:
+            Path(rec.folder).rmdir()
+        except OSError:
+            pass
+        self.store.delete_record(rec.id)
+        return files
+
+    # --- 復旧 ---
+    def recover(self) -> List[str]:
+        """異常終了した記録の確定済み本文を出力し直し、「未完了」とする。"""
+        ids = self.store.recover()
+        for rid in ids:
+            rec = self.store.record(rid)
+            closed = {s["idx"] for s in self.store.sections(rid)}
+            last_t = max([rec.position] + [u["t_end"] for u in self.store.utterances(rid)])
+            last = max([last_section_index(last_t, rec.interval_sec)] + self.store.utterance_sections(rid))
+            for idx in range(1, last + 1):
+                if idx in closed:
+                    continue
+                n = len(self.store.utterances(rid, idx))
+                t0 = (idx - 1) * rec.interval_sec
+                t1 = min(idx * rec.interval_sec, max(last_t, t0))
+                self.store.close_section(rid, idx, t0, t1, None if n else "発話なし",
+                                         "pending" if n else "none")
+                self.writer.write_section(rid, idx)
+            self.writer.write_full(rid)
+            self.store.update_record(rid, status="incomplete",
+                                     message="異常終了から復旧しました（メモリ上の未確定音声は復旧できません）")
+            self.emit({"type": "recovered", "record_id": rid})
+        return ids
+
+    def close(self) -> None:
+        if self.live and self.live.state not in ("stopped",):
+            self.live.stop()
+        if self.file_job:
+            self.file_job.cancel()
+            self.wait_file()
+        self.summaries.stop()
+        self.store.close()
+
+
+# --- C# アプリとの接続（標準入出力の JSON Lines） ---------------------------------
+
+def serve(engine_factory: Callable[[Callable[[dict], None]], Engine], stdin=None, stdout=None) -> int:
+    """1 行 1 コマンドの JSON を受け取り、イベントを 1 行 1 JSON で返す。
+
+    音声: {"cmd":"audio","source":"mic","pcm16":"<base64 16kHz mono int16 LE>"}
+    """
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    out_lock = threading.Lock()
+
+    def emit(ev: dict) -> None:
+        with out_lock:
+            stdout.write(json.dumps(ev, ensure_ascii=False, default=str) + "\n")
+            stdout.flush()
+
+    engine = engine_factory(emit)
+    emit({"type": "ready", "recovered": engine.recovered})
+    for line in stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            msg = json.loads(line)
+            req_id = msg.get("id")
+            cmd = msg.get("cmd")
+            result = _dispatch(engine, cmd, msg)
+            if cmd != "audio":
+                emit({"type": "ok", "id": req_id, "cmd": cmd, "result": result})
+            if cmd == "shutdown":
+                break
+        except Exception as e:  # noqa: BLE001
+            emit({"type": "error", "id": req_id, "kind": "command", "message": str(e)})
+    engine.close()
+    return 0
+
+
+def _dispatch(engine: Engine, cmd: str, m: dict):
+    if cmd == "audio":
+        pcm = np.frombuffer(base64.b64decode(m["pcm16"]), dtype="<i2").astype(np.float32) / 32768.0
+        engine.live.feed(m["source"], pcm, m.get("t"))
+        return None
+    if cmd == "start_live":
+        s = engine.start_live(m.get("mode", "both"), m.get("name"), m.get("directions"))
+        return {"record_id": s.pipeline.record.id, "folder": s.pipeline.record.folder}
+    if cmd == "pause":
+        engine.live.pause()
+        return None
+    if cmd == "resume":
+        engine.live.resume()
+        return None
+    if cmd == "stop_live":
+        return engine.stop_live()
+    if cmd == "mute":
+        engine.live.mute(m["source"], bool(m.get("on", True)))
+        return None
+    if cmd == "set_direction":
+        engine.live.set_direction(m["source"], m["direction"])
+        return None
+    if cmd == "input_lost":
+        engine.live.input_lost(m["source"], m.get("detail", ""))
+        return None
+    if cmd == "input_restored":
+        engine.live.input_restored(m["source"])
+        return None
+    if cmd == "check_file":
+        i = engine.check_file(m["path"])
+        return {"duration": i.duration, "codec": i.codec, "container": i.container}
+    if cmd == "add_file":
+        engine.add_file(m["path"], m.get("name"), m.get("direction"))
+        return None
+    if cmd == "cancel_file":
+        engine.cancel_file()
+        return None
+    if cmd == "history":
+        return [{"id": r.id, "name": r.name, "kind": r.kind, "created_at": r.created_at,
+                 "status": r.status, "folder": r.folder} for r in engine.store.records(m.get("query"))]
+    if cmd == "retranslate":
+        return engine.retranslate(m["utterance_id"], m.get("language"), m.get("text"))
+    if cmd == "rerun_summary":
+        return engine.rerun_summary(m["record_id"], m.get("section"))
+    if cmd == "export":
+        return [str(p) for p in engine.export(m["record_id"])]
+    if cmd == "delete_preview":
+        return [str(p) for p in engine.delete_preview(m["record_id"])]
+    if cmd == "delete":
+        return [str(p) for p in engine.delete(m["record_id"])]
+    if cmd == "shutdown":
+        return None
+    raise ValueError(f"不明なコマンド: {cmd}")

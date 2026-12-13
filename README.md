@@ -1,76 +1,103 @@
 # sound-dairy
 
-音声ファイルを **ローカル（オフライン）で** 文字起こしする CLI ツールです。
-[faster-whisper](https://github.com/SYSTRAN/faster-whisper)（OpenAI Whisper の高速実装）を使い、
-音声データを外部サービスへ送信せずに処理します。GPU がなくても CPU で動作します。
+「Windows 文字起こし・日英翻訳アプリ 機能・動作仕様書 v0.1」の **処理エンジン（Python 側）** です。
+仕様書 DEV-01 の構成のうち「別プロセスで実行する文字起こし・翻訳・要約・記録」を担当し、
+画面アプリ（C#／WPF）からは標準入出力の JSON Lines で操作します。試作・検証用の CLI も付属します。
 
-## インストール
+音声や本文を外部に送りません。初回のモデル準備後は、ネット接続なしで動作します（F-05）。
 
-Python 3.9 以上が必要です。
+## 構成
 
-```bash
-git clone <this repo> && cd sound-dairy
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-```
-
-## 使い方
-
-```bash
-# 1ファイルを文字起こし（音声と同じ場所に recording.txt を出力）
-sound-dairy recording.m4a
-
-# 日本語を指定し、字幕 (srt) とテキストを出力
-sound-dairy recording.m4a -l ja -f txt,srt
-
-# フォルダ内の音声をまとめて処理し、transcripts/ に全形式で出力
-sound-dairy ~/Voice\ Memos -l ja -f all -o transcripts
-
-# 精度重視（重い）
-sound-dairy meeting.mp3 -l ja -m large-v3-turbo
-```
-
-対応入力: wav / mp3 / m4a / aac / flac / ogg / opus / wma / webm / mp4 / mov / mkv
-（ディレクトリ指定時はサブフォルダも再帰的に探索します）
-
-出力形式 (`-f`): `txt`, `srt`, `vtt`, `json`（カンマ区切りで複数指定、`all` で全部）
-
-出力済みのファイルは自動でスキップするので、同じフォルダに何度実行しても新しい音声だけが処理されます（`--overwrite` で再処理）。
-
-### 主なオプション
-
-| オプション | 説明 |
-|---|---|
-| `-m, --model` | `tiny` / `base` / `small`(既定) / `medium` / `large-v3` / `large-v3-turbo`、またはローカルのモデルディレクトリ |
-| `-l, --language` | 言語コード（`ja`, `en` など）。省略時は自動判定 |
-| `-o, --output-dir` | 出力先。省略時は音声と同じ場所 |
-| `--device` | `auto` / `cpu` / `cuda` |
-| `--compute-type` | `int8`（CPU で高速）, `float16`（GPU）など |
-| `--initial-prompt` | 固有名詞や表記のヒント（例: `"株式会社サンプル、田中、佐藤"`） |
-| `--no-vad` | 無音区間の除去を無効化 |
-| `--model-dir` | モデルの保存先 |
-| `--local-only` | ネットワークに接続せず、キャッシュ済みモデルのみ使用 |
-
-### モデルの選び方（目安）
-
-| モデル | サイズ | 特徴 |
+| モジュール | 役割 | 仕様 |
 |---|---|---|
-| `tiny` / `base` | 〜150MB | 高速だが日本語の精度は低め |
-| `small` | 約 500MB | 既定。速度と精度のバランス |
-| `medium` | 約 1.5GB | 日本語でも実用的な精度 |
-| `large-v3-turbo` | 約 1.6GB | 高精度かつ large-v3 より高速。GPU があればおすすめ |
-| `large-v3` | 約 3GB | 最高精度、最も重い |
+| `vad.py` | Silero VAD（faster-whisper 同梱の ONNX）を 32 ms 単位で実行。無音待機、暫定・確定、20 秒での途中確定 | RT-01～03 |
+| `asr.py` | faster-whisper（small・CPU INT8）。日英自動判定と「言語要確認」 | DEV-01, TR-01 |
+| `translate.py` | OPUS-MT（CTranslate2 形式）で日↔英 | TR-01, TR-02 |
+| `summarize.py` | llama.cpp ＋ Qwen3-4B で区間要約。待ち行列は履歴に保存し、再起動後に再開 | OUT-03 |
+| `store.py` | SQLite の内部履歴。発話 ID で二重登録を防ぐ | OUT-01 |
+| `output.py` | 区間ファイル・全文。一時ファイルに書いてから置き換える | OUT-01, OUT-02 |
+| `pipeline.py` | 確定 → 保存 → 翻訳 → 区間を閉じる → 要約待ち（ライブ・ファイル共通） | TM-01 |
+| `live.py` | 2 系統の同時入力、一時停止／ミュート、遅延時の要約保留、120 秒で自動一時停止 | IN-02, DEV-02 |
+| `filejob.py` | 録音ファイルを再生位置で区切って処理。キャンセルすると「中断」、ライブ中は保留 | UI-02, UI-03 |
+| `engine.py` | 全体の制御、異常終了からの復旧、JSON Lines サーバー | DEV-02 |
+| `capture.py` | 試作用の音声取得（soundcard。Windows ではマイクと WASAPI ループバック） | IN-01 |
 
-## オフラインについて
-
-初回実行時のみ、モデルを Hugging Face からダウンロードします（`~/.cache/huggingface` に保存）。
-以降は `--local-only` を付ければ一切ネットワークに接続せずに動作します。
-音声データそのものが外部に送信されることはありません。
-
-## 開発
+## 導入
 
 ```bash
-pip install -e '.[dev]'
-pytest
+python -m venv .venv && .venv\Scripts\activate      # Windows
+pip install -e ".[live,summary,convert]"
+sound-dairy models --download    # 初回のみ。容量と配布元は `sound-dairy models` で確認できます
 ```
+
+- `live`: ライブ記録の試作（soundcard）
+- `summary`: 要約（llama-cpp-python）。入れなければ要約だけが「失敗」になり、本文は保存されます。
+- `convert`: OPUS-MT を CTranslate2 形式に変換するときだけ必要です（transformers, torch）。
+
+モデルとデータの保存先は `%LOCALAPPDATA%\LocalTranscript` です（`--home` または環境変数 `SOUND_DAIRY_HOME` で変更できます）。
+
+## 使い方（CLI）
+
+```bash
+# 録音済みファイル（WAV / MP3 / M4A / FLAC）
+sound-dairy file 会議.m4a -n 設計定例 --direction auto -i 60
+
+# ライブ: マイク＝日→英、PC音声＝英→日（Web会議の設定例）
+sound-dairy live -m both --mic-direction ja-en --pc-direction en-ja -n 設計定例
+
+sound-dairy history -s 定例        # 記録名・本文で検索
+sound-dairy show <記録ID>          # 区間・要約の状態
+sound-dairy summarize <記録ID>     # 失敗した要約だけを再実行
+sound-dairy retranslate <発話ID> --lang en   # 言語を直して再翻訳
+sound-dairy export <記録ID>        # 再出力
+sound-dairy delete <記録ID>        # 生成ファイルを表示してから削除（録音ファイルは消さない）
+sound-dairy config interval_min=30 vad.start_threshold=0.5
+```
+
+翻訳方向: `auto`（日英自動・初期値）／`ja-en`／`en-ja`／`off`（翻訳オフ。`off-ja`・`off-en` で認識言語を固定）
+
+## 出力（記録ごとのフォルダー `Records\<開始日時>_<ID>\`）
+
+| ファイル | 内容 |
+|---|---|
+| `001_transcript.md` | 区間が閉じた時点で出力。`[時刻] マイク／PC音声　原文` |
+| `001_bilingual.md` | 原文と訳文の対。翻訳が遅れた行は「翻訳待ち」とし、届いたら更新 |
+| `001_summary.md` | 要点・決定事項・対応事項・未決事項。「AI生成・要確認」付きで、時刻から本文へリンク |
+| `full.txt` | 停止時・処理完了時に全区間を結合 |
+
+発話のない区間はファイルを作らず、履歴に「発話なし」と記録します。ライブは実際の時刻、ファイルは再生位置で表示します。
+
+## 画面アプリとの接続（`sound-dairy serve`）
+
+1 行に 1 つの JSON を標準入力に送り、イベントを標準出力に 1 行ずつ受け取ります。
+
+```jsonc
+{"id":1,"cmd":"start_live","mode":"both","name":"設計定例","directions":{"mic":"ja-en","pc":"en-ja"}}
+{"cmd":"audio","source":"mic","pcm16":"<16kHz・モノラル・int16LE を base64>"}   // t（経過秒）は省略可
+{"id":2,"cmd":"pause"}  {"id":3,"cmd":"resume"}  {"id":4,"cmd":"mute","source":"pc","on":true}
+{"id":5,"cmd":"stop_live"}
+{"id":6,"cmd":"add_file","path":"C:\\rec\\a.m4a","direction":"auto"}
+// ほかに set_direction, input_lost, input_restored, check_file, cancel_file, history,
+//       retranslate, rerun_summary, export, delete_preview, delete, shutdown
+```
+
+主なイベント: `level`（入力ごとの音量・検出状態）、`interim`（認識中）、`final`、`translation`（`provisional: true` は暫定）、
+`translation_failed`、`section_closed`、`summary_done`／`summary_failed`／`summary_held`、`progress`、`delay`、`state`、`record_finished`、`error`
+
+## 試験
+
+```bash
+pip install -e ".[dev]" && pytest
+```
+
+音声認識・翻訳・要約は偽物に差し替え、発話検出は実際の Silero VAD で試験します。
+第 9 章の受入試験のうち、モデルや実機に依存しない部分（T02 無音、T03 2 系統、T06・T07 区切り、
+T01 破損ファイル、T05 翻訳障害、T09 要約失敗・異常終了からの復旧）をここで確認しています。
+
+## 未実装・確認が必要な点
+
+- **画面（C#／WPF）、WASAPI での取得、タスクトレイ、配布用パッケージ**: 未実装です。このリポジトリは処理プロセスのみです。
+- **発話検出の担当**: 仕様では C# 側の ONNX Runtime で実行する案ですが、ここではエンジン側で実行しています（試験しやすく、C# 側は PCM を送るだけで済むため）。
+- **英→日翻訳モデル**: 仕様にある `opus-mt-en-jap` は聖書コーパスで学習されたモデルで、会議の訳には向かない可能性があります。第 1 段階の評価で `Helsinki-NLP/opus-tatoeba-en-ja` などと比較することを勧めます（設定 `mt_en_ja` で差し替えられます）。
+- **実モデルでの動作・性能**: 開発環境ではモデルを取得できなかったため、実際の whisper・OPUS-MT・Qwen3 は未検証です。性能目標（第 10 章）の測定も未実施です。
+- **ライブ試作（capture.py）**: 実機の音声機器がない環境で書いたため、未検証です。

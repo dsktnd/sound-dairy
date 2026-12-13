@@ -1,0 +1,164 @@
+"""設定値と保存場所。
+
+仕様書の初期値（RT-02 の発話検出、TM-01 の区切り間隔、TR-01 の翻訳方向など）をここに集める。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Optional, Tuple
+
+SAMPLE_RATE = 16000
+
+# 入力元。ラベルは個人名ではなく入力の種類を表す（OUT-02）。
+SOURCE_LABELS = {"mic": "マイク", "pc": "PC音声", "file": "音声"}
+SOURCE_ORDER = {"mic": 0, "pc": 1, "file": 2}  # 同時刻はマイクを先に表示（IN-02）
+
+# 翻訳方向（TR-01）。off は指定の認識言語で原文だけを残す。
+DIRECTIONS = ("auto", "ja-en", "en-ja", "off", "off-ja", "off-en")
+DIRECTION_LABELS = {
+    "auto": "日英自動",
+    "ja-en": "日 → 英",
+    "en-ja": "英 → 日",
+    "off": "翻訳オフ（言語自動）",
+    "off-ja": "翻訳オフ（日本語）",
+    "off-en": "翻訳オフ（英語）",
+}
+
+INTERVAL_PRESETS = (15, 30, 60, 90, 120)
+
+
+def parse_direction(direction: str) -> Tuple[Optional[str], bool]:
+    """翻訳方向から (認識言語, 翻訳するか) を返す。認識言語 None は日英の自動判定。"""
+    if direction not in DIRECTIONS:
+        raise ValueError(f"未対応の翻訳方向: {direction}（{', '.join(DIRECTIONS)}）")
+    if direction == "ja-en":
+        return "ja", True
+    if direction == "en-ja":
+        return "en", True
+    if direction == "auto":
+        return None, True
+    if direction == "off-ja":
+        return "ja", False
+    if direction == "off-en":
+        return "en", False
+    return None, False
+
+
+def other_language(lang: str) -> str:
+    return "en" if lang == "ja" else "ja"
+
+
+def app_root() -> Path:
+    """アプリのデータ置き場。Windows は %LOCALAPPDATA%\\LocalTranscript。"""
+    env = os.environ.get("SOUND_DAIRY_HOME")
+    if env:
+        return Path(env)
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "LocalTranscript"
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "LocalTranscript"
+
+
+@dataclass
+class VadSettings:
+    """発話検出（RT-02, RT-03）。1フレーム = 512サンプル = 32ミリ秒。"""
+
+    start_threshold: float = 0.60  # この確率以上が
+    start_frames: int = 3  # 3回続いたら発話開始
+    end_threshold: float = 0.35  # この確率未満が
+    end_frames: int = 25  # 25回（約0.8秒）続いたら発話終了
+    preroll_sec: float = 0.5  # 無音待機中にメモリ上で保持する直前の音
+    interim_sec: float = 3.0  # 暫定文の更新間隔
+    max_utterance_sec: float = 20.0  # 途切れない発話をここで途中確定
+    overlap_sec: float = 1.0  # 途中確定した末尾を次の認識の文脈に使う長さ
+
+
+@dataclass
+class Settings:
+    interval_min: int = 60  # 区切り間隔（1～240分）
+    records_dir: str = ""  # 空なら <app_root>/Records
+    models_dir: str = ""  # 空なら <app_root>/models
+    mic_direction: str = "auto"
+    pc_direction: str = "auto"
+    file_direction: str = "auto"
+    mic_device: Optional[str] = None
+    pc_device: Optional[str] = None
+    whisper_model: str = "small"  # モデル名、models_dir 内のフォルダー名、またはパス
+    whisper_compute_type: str = "int8"
+    cpu_threads: int = 0
+    translation_interim_sec: float = 4.0  # 仮訳を要求する間隔（TR-02）
+    mt_ja_en: str = "opus-mt-ja-en"
+    mt_en_ja: str = "opus-mt-en-jap"
+    llm_model: str = "Qwen3-4B-Q4_K_M.gguf"
+    llm_threads: int = 0
+    llm_ctx: int = 8192
+    vad: VadSettings = field(default_factory=VadSettings)
+
+    def validate(self) -> None:
+        if not 1 <= int(self.interval_min) <= 240:
+            raise ValueError("区切り間隔は1～240分の整数で指定してください")
+        for name in ("mic_direction", "pc_direction", "file_direction"):
+            parse_direction(getattr(self, name))
+
+    @property
+    def interval_sec(self) -> float:
+        return float(self.interval_min) * 60.0
+
+    def records_path(self) -> Path:
+        return Path(self.records_dir) if self.records_dir else app_root() / "Records"
+
+    def models_path(self) -> Path:
+        return Path(self.models_dir) if self.models_dir else app_root() / "models"
+
+    def resolve_model(self, name: str) -> Path:
+        p = Path(name)
+        if p.is_absolute() or p.exists():
+            return p
+        return self.models_path() / name
+
+    # --- 保存・読込 ---
+    @classmethod
+    def load(cls, path: Optional[Path] = None) -> "Settings":
+        path = path or app_root() / "settings.json"
+        s = cls()
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            vad = data.pop("vad", {}) or {}
+            names = {f.name for f in fields(cls)}
+            for k, v in data.items():
+                if k in names:
+                    setattr(s, k, v)
+            vnames = {f.name for f in fields(VadSettings)}
+            for k, v in vad.items():
+                if k in vnames:
+                    setattr(s.vad, k, v)
+        return s
+
+    def save(self, path: Optional[Path] = None) -> Path:
+        path = path or app_root() / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+
+    def set_value(self, key: str, value: str) -> None:
+        """"vad.start_threshold=0.5" 形式の設定変更（CLI 用）。"""
+        target, name = (self.vad, key[4:]) if key.startswith("vad.") else (self, key)
+        if not hasattr(target, name):
+            raise KeyError(key)
+        cur = getattr(target, name)
+        if isinstance(cur, bool):
+            val = value.lower() in ("1", "true", "yes", "on")
+        elif isinstance(cur, int):
+            val = int(value)
+        elif isinstance(cur, float):
+            val = float(value)
+        else:
+            val = None if value in ("", "none", "null") else value
+        setattr(target, name, val)
+        self.validate()

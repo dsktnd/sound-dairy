@@ -1,17 +1,26 @@
 [project]
 name = "sound-dairy"
-version = "0.1.0"
-description = "音声ファイルをローカル（オフライン）で文字起こしする CLI ツール"
+version = "0.2.0"
+description = "端末内で完結する日英の文字起こし・翻訳・要約エンジン（Windows 文字起こしアプリの処理プロセス）"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
     "faster-whisper>=1.0.0",
     # PyAV 19 で av.open() の引数が変わり faster-whisper の音声デコードが壊れるため固定
     "av>=11,<19",
+    "ctranslate2>=4.0",
+    "sentencepiece>=0.2",
+    "numpy",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+# ライブ記録の試作（マイク・WASAPI ループバックの取得）
+live = ["soundcard>=0.4"]
+# 区間要約（llama.cpp）
+summary = ["llama-cpp-python>=0.3"]
+# 初回の OPUS-MT → CTranslate2 変換
+convert = ["transformers>=4.40", "torch"]
 
 [project.scripts]
 sound-dairy = "sound_dairy.cli:main"
