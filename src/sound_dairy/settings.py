@@ -53,6 +53,19 @@ def other_language(lang: str) -> str:
     return "en" if lang == "ja" else "ja"
 
 
+def bundled_models_path() -> Optional[Path]:
+    """インストーラーで同梱したモデルの場所（読み取り専用）。
+
+    配布版は <インストール先>/engine/sound-dairy-engine.exe なので、その 1 つ上の models。
+    """
+    env = os.environ.get("SOUND_DAIRY_BUNDLED_MODELS")
+    if env:
+        return Path(env)
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent.parent / "models"
+    return None
+
+
 def app_root() -> Path:
     """アプリのデータ置き場。Windows は %LOCALAPPDATA%\\LocalTranscript。"""
     env = os.environ.get("SOUND_DAIRY_HOME")
@@ -118,9 +131,13 @@ class Settings:
 
     def resolve_model(self, name: str) -> Path:
         p = Path(name)
-        if p.is_absolute() or p.exists():
+        if p.is_absolute():
             return p
-        return self.models_path() / name
+        user = self.models_path() / name
+        bundled = bundled_models_path()
+        if not user.exists() and bundled is not None and (bundled / name).exists():
+            return bundled / name
+        return user
 
     # --- 保存・読込 ---
     @classmethod

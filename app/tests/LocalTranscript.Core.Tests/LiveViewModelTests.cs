@@ -145,3 +145,66 @@ public class LiveViewModelTests
         Assert.Equal(0.5, SettingsViewModel.SensitivityFrom(0.60), 3);
     }
 }
+
+public class ModelsViewModelTests
+{
+    private sealed class FakeDownloader : IModelDownloader
+    {
+        public List<string> Keys { get; } = new();
+
+        public Task DownloadAsync(IReadOnlyList<string> keys, IProgress<string> progress, CancellationToken ct)
+        {
+            Keys.AddRange(keys);
+            progress.Report("取得中");
+            return Task.CompletedTask;
+        }
+    }
+
+    private static object Model(string key, bool installed, bool bundled = false) => new
+    {
+        key, purpose = key, size = "1 MB", source = "repo/" + key, path = "/m/" + key, installed, bundled,
+    };
+
+    [Fact]
+    public async Task Downloads_only_missing_models_after_confirmation_and_reloads()
+    {
+        var installed = false;
+        var engine = new FakeEngine
+        {
+            Reply = (cmd, _) => cmd == "models"
+                ? new[] { Model("asr", installed), Model("ja-en", true, true), Model("summary", false) }
+                : null,
+        };
+        var dialogs = new FakeDialogs { ConfirmResult = false };
+        var dl = new FakeDownloader();
+        var vm = new ModelsViewModel(engine, dl, dialogs);
+        await vm.RefreshAsync();
+        Assert.False(vm.AsrReady);
+        Assert.Contains("文字起こしモデルが未導入", vm.Summary);
+        Assert.Equal("導入済み（同梱）", vm.Items[1].StatusLabel);
+
+        await vm.DownloadCommand.ExecuteAsync(); // 確認でキャンセル
+        Assert.Empty(dl.Keys);
+
+        dialogs.ConfirmResult = true;
+        installed = true;
+        await vm.DownloadCommand.ExecuteAsync();
+        Assert.Equal(["asr", "summary"], dl.Keys);
+        Assert.Contains("models_reload", engine.Commands);
+        Assert.True(vm.AsrReady);
+        // Progress<T> は画面スレッド（試験ではスレッドプール）経由で非同期に届く
+        for (var i = 0; i < 100 && !vm.Log.Contains("取得中"); i++) await Task.Delay(10);
+        Assert.Contains("取得中", vm.Log);
+    }
+
+    [Fact]
+    public void Launch_options_for_other_commands()
+    {
+        var o = EngineLaunchOptions.Resolve("/nonexistent", "/py", demo: true, home: "/h");
+        Assert.Equal(["-m", "sound_dairy", "serve", "--demo"], o.Arguments);
+        var d = o.ForCommand("models", "--download", "asr");
+        Assert.Equal("/py", d.FileName);
+        Assert.Equal(["-m", "sound_dairy", "models", "--download", "asr"], d.Arguments);
+        Assert.Equal("/h", d.Environment["SOUND_DAIRY_HOME"]);
+    }
+}

@@ -119,6 +119,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("models", help="モデルの導入状況を表示・初回取得する")
     p.add_argument("--download", nargs="*", metavar="KEY", help="取得するモデル（asr ja-en en-ja summary。省略で全部）")
     sub.add_parser("devices", help="入力機器の一覧（試作）")
+    p = sub.add_parser("selftest", help="同梱ライブラリの自己診断（ネットワーク接続なし）")
+    p.add_argument("--require-llama", action="store_true", help="要約（llama.cpp）も必須にする")
+    p = sub.add_parser("import-models", help="フォルダーからモデルを導入する（ローカル導入）")
+    p.add_argument("path")
     p = sub.add_parser("config", help="設定の表示・変更（例: interval_min=30 vad.start_threshold=0.5）")
     p.add_argument("assign", nargs="*")
     p = sub.add_parser("serve", help="画面アプリ用の処理プロセスとして起動（標準入出力の JSON Lines）")
@@ -141,6 +145,10 @@ def load_settings(args) -> Settings:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # パイプ・ファイルへの出力は UTF-8 に固定する（Windows の既定の文字コードでは日本語を書けない場合がある）
+        if stream is not None and not stream.isatty() and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args(argv)
     if args.home:
         os.environ["SOUND_DAIRY_HOME"] = args.home
@@ -348,12 +356,27 @@ def cmd_models(args) -> int:
         keys = args.download or [m.key for m in specs]
         for m in specs:
             if m.key in keys:
-                download(s, m)
+                download(s, m, log=lambda msg: print(msg, flush=True))
+                print(f"完了: {m.key}", flush=True)
     print(f"モデルの保存先: {s.models_path()}")
     for m in specs:
         mark = "導入済み" if is_installed(s, m) else "未導入"
         print(f"  [{mark}] {m.key:8} {m.purpose:8} {m.size:18} 配布元 {m.repo}\n           → {model_path(s, m)}")
     return 0
+
+
+def cmd_selftest(args) -> int:
+    from .selftest import run
+
+    return run(require_llama=args.require_llama)
+
+
+def cmd_import_models(args) -> int:
+    from .models import import_from
+
+    done = import_from(Settings.load(), Path(args.path))
+    print(f"導入しました: {', '.join(done) or 'なし'}")
+    return 0 if done else 1
 
 
 def cmd_devices(args) -> int:
@@ -393,7 +416,7 @@ def cmd_serve(args) -> int:
 COMMANDS = {
     "file": cmd_file, "live": cmd_live, "history": cmd_history, "show": cmd_show, "export": cmd_export,
     "summarize": cmd_summarize, "retranslate": cmd_retranslate, "delete": cmd_delete,
-    "models": cmd_models, "devices": cmd_devices, "config": cmd_config, "serve": cmd_serve,
+    "models": cmd_models, "devices": cmd_devices, "selftest": cmd_selftest, "import-models": cmd_import_models, "config": cmd_config, "serve": cmd_serve,
 }
 
 if __name__ == "__main__":

@@ -21,6 +21,9 @@
             <TabItem Header="設定">
                 <views:SettingsView DataContext="{Binding Settings}" />
             </TabItem>
+            <TabItem Header="モデル">
+                <views:ModelsView DataContext="{Binding Models}" />
+            </TabItem>
         </TabControl>
     </DockPanel>
 </Window>

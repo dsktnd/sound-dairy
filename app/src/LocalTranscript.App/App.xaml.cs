@@ -28,7 +28,8 @@ public partial class App : System.Windows.Application
             args.Contains("--demo"), Arg("--home"));
         _engine = new EngineClient(options);
         var dialogs = new WpfDialogs();
-        var vm = new MainViewModel(_engine, new WasapiAudioDevices(), dialogs, new WpfDispatcher());
+        var vm = new MainViewModel(_engine, new WasapiAudioDevices(), dialogs, new WpfDispatcher(),
+            new ProcessModelDownloader(options));
         var window = new MainWindow(vm);
         MainWindow = window;
         window.Show();

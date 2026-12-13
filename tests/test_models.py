@@ -1,0 +1,56 @@
+"""モデルの同梱・ローカル導入（DEV-01: 一括取得かローカル導入を選べる）。"""
+
+from pathlib import Path
+
+from sound_dairy.models import import_from, is_installed, model_specs, status
+from sound_dairy.settings import Settings
+
+
+def make_opus(d: Path) -> Path:
+    d.mkdir(parents=True)
+    for f in ("model.bin", "source.spm", "target.spm"):
+        (d / f).write_bytes(b"x")
+    return d
+
+
+def test_bundled_models_are_used_when_user_has_none(tmp_path, monkeypatch):
+    bundled = tmp_path / "Program Files" / "models"
+    make_opus(bundled / "opus-mt-ja-en")
+    monkeypatch.setenv("SOUND_DAIRY_BUNDLED_MODELS", str(bundled))
+    s = Settings(models_dir=str(tmp_path / "user"))
+    st = {m["key"]: m for m in status(s)}
+    assert st["ja-en"]["installed"] and st["ja-en"]["bundled"]
+    assert not st["asr"]["installed"] and not st["asr"]["bundled"]
+    # 利用者が自分で導入したものを優先する
+    make_opus(tmp_path / "user" / "opus-mt-ja-en")
+    st = {m["key"]: m for m in status(s)}
+    assert st["ja-en"]["installed"] and not st["ja-en"]["bundled"]
+
+
+def test_import_from_folder(tmp_path):
+    src = tmp_path / "usb"
+    make_opus(src / "models" / "opus-mt-en-jap")
+    w = src / "faster-whisper-small"
+    w.mkdir(parents=True)
+    (w / "model.bin").write_bytes(b"x")
+    (src / "Qwen3-4B-Q4_K_M.gguf").write_bytes(b"gguf")
+    (src / "opus-mt-ja-en").mkdir()  # 中身が足りない
+    s = Settings(models_dir=str(tmp_path / "user"))
+    logs = []
+    done = import_from(s, src, log=logs.append)
+    assert sorted(done) == ["asr", "en-ja", "summary"]
+    assert any("形式が正しくありません" in x for x in logs)
+    assert all(is_installed(s, m) for m in model_specs(s) if m.key in done)
+    assert (src / "Qwen3-4B-Q4_K_M.gguf").exists()  # 元は残す
+
+
+def test_serve_models_command(make_engine, tmp_path):
+    from sound_dairy.engine import _dispatch
+
+    e = make_engine()
+    e.settings.models_dir = str(tmp_path / "m")
+    keys = [m["key"] for m in _dispatch(e, "models", {})]
+    assert keys == ["asr", "ja-en", "en-ja", "summary"]
+    src = tmp_path / "src"
+    make_opus(src / "opus-mt-ja-en")
+    assert _dispatch(e, "models_import", {"path": str(src)}) == ["ja-en"]

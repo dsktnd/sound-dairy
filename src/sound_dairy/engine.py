@@ -124,6 +124,13 @@ class Engine:
         if not self.settings.resolve_model(self.settings.llm_model).exists() and self._llm_is_default:
             self.emit({"type": "status", "message": "要約モデルが未導入のため、要約は作成されません（本文は保存します）"})
 
+    def reset_models(self) -> None:
+        """モデルの導入後に読み込み直す（実行中の記録がないときだけ）。"""
+        with self._model_lock:
+            if not (self.live and self.live.state != "stopped") and not self.file_job:
+                self._asr = None
+                self._translator = None
+
     @property
     def translator(self):
         with self._model_lock:
@@ -481,6 +488,19 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         return engine.settings_dict()
     if cmd == "settings_set":
         return engine.update_settings(m.get("values") or {})
+    if cmd == "models":
+        from .models import status
+
+        return status(engine.settings)
+    if cmd == "models_import":
+        from .models import import_from
+
+        done = import_from(engine.settings, Path(m["path"]), log=lambda msg: engine.emit({"type": "status", "message": msg}))
+        engine.reset_models()
+        return done
+    if cmd == "models_reload":
+        engine.reset_models()
+        return None
     if cmd == "status":
         live = engine.live
         return {"live": live.state if live else "stopped",

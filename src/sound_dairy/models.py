@@ -40,6 +40,13 @@ def model_path(s: Settings, spec: ModelSpec) -> Path:
     return s.resolve_model(spec.folder)
 
 
+def is_bundled(s: Settings, spec: ModelSpec) -> bool:
+    from .settings import bundled_models_path
+
+    b = bundled_models_path()
+    return b is not None and model_path(s, spec).parent == b
+
+
 def is_installed(s: Settings, spec: ModelSpec) -> bool:
     p = model_path(s, spec)
     if spec.kind == "gguf":
@@ -62,7 +69,7 @@ def download(s: Settings, spec: ModelSpec, log=print) -> Path:
     """配布元から取得する。OPUS-MT は CTranslate2 形式へ変換する（transformers が必要）。"""
     from huggingface_hub import hf_hub_download, snapshot_download
 
-    dest = model_path(s, spec)
+    dest = s.models_path() / spec.folder  # 取得先は常に利用者のモデルフォルダー
     dest.parent.mkdir(parents=True, exist_ok=True)
     log(f"取得中: {spec.purpose} {spec.repo} → {dest}")
     if spec.kind == "whisper":
@@ -77,6 +84,9 @@ def download(s: Settings, spec: ModelSpec, log=print) -> Path:
             from ctranslate2.converters import TransformersConverter
         except ImportError as e:  # pragma: no cover
             raise RuntimeError("ctranslate2 が必要です") from e
+        if is_installed(s, spec):
+            log(f"  {spec.purpose} は導入済みです（同梱）")
+            return model_path(s, spec)
         try:
             import transformers  # noqa: F401
         except ImportError as e:
@@ -88,3 +98,39 @@ def download(s: Settings, spec: ModelSpec, log=print) -> Path:
             str(dest), quantization="int8", force=True
         )
     return dest
+
+
+def status(s: Settings) -> List[dict]:
+    """初回準備の画面用。容量・配布元・導入状況。"""
+    return [{
+        "key": m.key, "purpose": m.purpose, "size": m.size, "source": m.repo, "kind": m.kind,
+        "folder": m.folder, "path": str(model_path(s, m)), "installed": is_installed(s, m),
+        "bundled": is_bundled(s, m),
+    } for m in model_specs(s)]
+
+
+def import_from(s: Settings, src: Path, log=print) -> List[str]:
+    """ローカル導入。src（またはその中の models）にある同名のフォルダー・ファイルをコピーする。"""
+    src = Path(src)
+    if not src.exists():
+        raise FileNotFoundError(f"フォルダーが見つかりません: {src}")
+    done: List[str] = []
+    for m in model_specs(s):
+        candidates = [src / m.folder, src / "models" / m.folder]
+        if src.name == m.folder:
+            candidates.insert(0, src)
+        found = next((c for c in candidates if c.exists()), None)
+        if found is None:
+            continue
+        dest = s.models_path() / m.folder
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        log(f"導入中: {m.purpose} {found} → {dest}")
+        if found.is_dir():
+            shutil.copytree(found, dest, dirs_exist_ok=True)
+        else:
+            shutil.copy2(found, dest)
+        if is_installed(s, m):
+            done.append(m.key)
+        else:
+            log(f"  形式が正しくありません: {found}")
+    return done

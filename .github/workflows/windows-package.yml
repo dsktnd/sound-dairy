@@ -1,0 +1,61 @@
+# Windows 用の配布物（処理エンジンの exe・画面アプリ・インストーラー）を作る。
+# 試験をすべて通してから packaging/build.ps1 を実行し、インストーラーを成果物として保存する。
+name: windows-package
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: ["main", "claude/**"]
+    paths:
+      - "src/**"
+      - "app/**"
+      - "packaging/**"
+      - "installer/**"
+      - "pyproject.toml"
+      - "THIRD_PARTY_NOTICES.md"
+      - ".github/workflows/windows-package.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Python の試験
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m pytest -q
+
+      - name: 画面アプリの試験
+        run: dotnet test app/LocalTranscript.sln -c Release
+        env:
+          SOUND_DAIRY_PYTHON: python
+
+      - name: Inno Setup の確認
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: 配布物の作成
+        shell: pwsh
+        run: ./packaging/build.ps1 -Python python
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalTranscript-Setup
+          path: build/installer/*.exe
+          if-no-files-found: error
+          retention-days: 14
