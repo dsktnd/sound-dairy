@@ -6,7 +6,10 @@
         FontFamily="Yu Gothic UI, Meiryo UI" FontSize="13">
     <DockPanel>
         <Border DockPanel.Dock="Bottom" Background="#F3F3F3" Padding="8,3">
-            <TextBlock Text="{Binding EngineStatus}" Foreground="#555" />
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding Notice}" Foreground="#555" TextTrimming="CharacterEllipsis" MaxWidth="600" />
+                <TextBlock Text="{Binding EngineStatus}" Foreground="#555" />
+            </DockPanel>
         </Border>
         <TabControl SelectedIndex="{Binding SelectedTab}" Margin="6">
             <TabItem Header="リアルタイム">

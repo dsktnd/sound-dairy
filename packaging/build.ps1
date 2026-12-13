@@ -7,9 +7,11 @@
   2. 翻訳モデル（OPUS-MT）を CTranslate2 形式に変換する（torch が必要なため、ビルド時に済ませて同梱する）
   3. PyInstaller で engine\ を作り、自己診断（selftest）を実行する
   4. 画面アプリを自己完結型（.NET ランタイム込み）で発行する
-  5. Inno Setup でインストーラーを作る
+  5. インストール不要のポータブル版（zip）を作る
+  6. Inno Setup でインストーラーを作る
 
-  成果物: build\installer\LocalTranscript-Setup-<版>.exe
+  成果物: build\portable\LocalTranscript-Portable-<版>.zip
+          build\installer\LocalTranscript-Setup-<版>.exe
   文字起こし（約 480 MB）と要約（約 2.5 GB）のモデルは同梱せず、初回起動時に取得または導入する。
 
 .EXAMPLE
@@ -19,6 +21,7 @@ param(
     [string]$Python = "python",
     [string]$Version = "",
     [switch]$SkipTranslationModels,
+    [switch]$SkipPortable,
     [switch]$SkipInstaller
 )
 
@@ -88,7 +91,9 @@ Step "画面アプリ（dotnet publish）"
 $App = Join-Path $Build "app"
 if (Test-Path $App) { Remove-Item $App -Recurse -Force }
 Run "dotnet" @("publish", "app\src\LocalTranscript.App\LocalTranscript.App.csproj", "-c", "Release",
-    "-r", "win-x64", "--self-contained", "true", "-p:Version=$Version", "-p:DebugType=none", "-o", $App)
+    "-r", "win-x64", "--self-contained", "true", "-p:Version=$Version", "-p:DebugType=none",
+    # 画面アプリは exe 1 つにまとめる（配布フォルダーを LocalTranscript.exe・engine・models だけにする）
+    "-p:PublishSingleFile=true", "-p:IncludeNativeLibrariesForSelfExtract=true", "-o", $App)
 
 Step "配布フォルダーの組み立て"
 Copy-Item $EngineDir (Join-Path $App "engine") -Recurse
@@ -112,7 +117,30 @@ $out | Write-Host
 if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "同梱した翻訳モデルが見つかりません" }
 Remove-Item Env:\SOUND_DAIRY_HOME
 
-# --- 5. インストーラー ----------------------------------------------------------------
+# --- 5. ポータブル版 ------------------------------------------------------------------
+if (-not $SkipPortable) {
+    Step "ポータブル版（zip）"
+    $PortableRoot = Join-Path $Build "portable"
+    $Portable = Join-Path $PortableRoot "LocalTranscript"
+    if (Test-Path $PortableRoot) { Remove-Item $PortableRoot -Recurse -Force }
+    New-Item -ItemType Directory $Portable | Out-Null
+    Copy-Item (Join-Path $App "*") $Portable -Recurse -Exclude "THIRD_PARTY_NOTICES.txt"
+    Copy-Item packaging\portable\portable.txt $Portable
+    Copy-Item packaging\portable\README.txt (Join-Path $Portable "はじめにお読みください.txt")
+    # 展開したフォルダーで、処理エンジンが同梱モデルを見つけられ、data\ に書き込めることを確かめる
+    $env:SOUND_DAIRY_HOME = Join-Path $Portable "data"
+    Run (Join-Path $Portable "engine\sound-dairy-engine.exe") @("selftest")
+    Remove-Item Env:\SOUND_DAIRY_HOME
+    Remove-Item (Join-Path $Portable "data") -Recurse -Force
+    $Zip = Join-Path $PortableRoot "LocalTranscript-Portable-$Version.zip"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # フォルダーごと入れる（展開すると LocalTranscript\ ができる）
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($Portable, $Zip,
+        [System.IO.Compression.CompressionLevel]::Optimal, $true)
+    Write-Host "ポータブル版: $Zip（$([math]::Round((Get-Item $Zip).Length / 1MB)) MB）"
+}
+
+# --- 6. インストーラー ----------------------------------------------------------------
 if ($SkipInstaller) { Write-Host "`n完了（インストーラーは作成していません）: $App"; exit 0 }
 Step "インストーラー（Inno Setup）"
 $Iscc = @(

@@ -1,5 +1,5 @@
 # Windows 用の配布物（処理エンジンの exe・画面アプリ・インストーラー）を作る。
-# 試験をすべて通してから packaging/build.ps1 を実行し、インストーラーを成果物として保存する。
+# 試験をすべて通してから packaging/build.ps1 を実行し、ポータブル版（zip）とインストーラーを成果物として保存する。
 name: windows-package
 
 on:
@@ -52,6 +52,15 @@ jobs:
       - name: 配布物の作成
         shell: pwsh
         run: ./packaging/build.ps1 -Python python
+
+      - uses: actions/upload-artifact@v4
+        with:
+          # 成果物はダウンロード時に zip になるので、zip の二重化を避けてフォルダーをそのまま上げる
+          # （ダウンロードした LocalTranscript-Portable.zip を展開すればそのまま使える）
+          name: LocalTranscript-Portable
+          path: build/portable/LocalTranscript/
+          if-no-files-found: error
+          retention-days: 14
 
       - uses: actions/upload-artifact@v4
         with:

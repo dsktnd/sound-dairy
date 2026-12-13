@@ -23,7 +23,20 @@
 | `engine.py` | 全体の制御、異常終了からの復旧、JSON Lines サーバー | DEV-02 |
 | `capture.py` | 試作用の音声取得（soundcard。Windows ではマイクと WASAPI ループバック） | IN-01 |
 
-## 導入
+## ポータブル版（インストール不要）
+
+1. GitHub Actions の `windows-package` の実行結果から成果物 **LocalTranscript-Portable** をダウンロードする
+   （手元で作る場合は `build\portable\LocalTranscript-Portable-<版>.zip`）
+2. zip を右クリック →「プロパティ」→「許可する」にチェック（Windows の警告を減らすため）
+3. デスクトップや USB メモリなど、**書き込める場所**に展開して `LocalTranscript.exe` を起動する
+
+`LocalTranscript.exe` と同じフォルダーに `portable.txt` があると、記録・履歴・設定・取得したモデルをすべて
+そのフォルダーの `data\` に保存し、PC 本体（`%LOCALAPPDATA%`）には書き込みません。フォルダーごとコピーすれば
+別の PC へ移せ、フォルダーごと削除すれば消えます。書き込めない場所（`C:\Program Files` など）に展開した場合は、
+画面下に案内を出して通常の保存先を使います。文字起こしと要約のモデルは同梱していないため、初回の「モデル」タブで
+取得または取り込みを行います（翻訳モデルは同梱済み）。詳しくは同梱の「はじめにお読みください.txt」を参照してください。
+
+## 導入（開発用）
 
 ```bash
 python -m venv .venv && .venv\Scripts\activate      # Windows
@@ -100,25 +113,28 @@ T01 破損ファイル、T05 翻訳障害、T09 要約失敗・異常終了か�
 ## 配布物の作成（Windows）
 
 ```powershell
-pwsh -File packaging\build.ps1        # → build\installer\LocalTranscript-Setup-<版>.exe
+pwsh -File packaging\build.ps1        # → build\portable\LocalTranscript-Portable-<版>.zip
+                                      #   build\installer\LocalTranscript-Setup-<版>.exe
 ```
 
 1. 処理エンジンを PyInstaller で `engine\sound-dairy-engine.exe`（フォルダー形式）にまとめ、`selftest` で同梱ライブラリを確認
 2. 翻訳モデル（OPUS-MT）を CTranslate2 形式に変換して同梱（変換に torch が必要なため、ビルド時に済ませる）
-3. 画面アプリを .NET ランタイム込みで発行
-4. Inno Setup 6 でインストーラーを作成（管理者権限なしで自分用にインストール可。記録・モデルはアンインストールしても残す）
+3. 画面アプリを .NET ランタイム込みの exe 1 つとして発行
+4. ポータブル版の zip を作成（`portable.txt` と説明書を追加し、展開後のフォルダーで `selftest` を実行して確認）
+5. Inno Setup 6 でインストーラーを作成（管理者権限なしで自分用にインストール可。記録・モデルはアンインストールしても残す）
 
 文字起こし（約 480 MB）と要約（約 2.5 GB）のモデルは同梱しません。初回起動時の「モデル」タブで、
 容量と配布元を確認してから一括取得するか、別の PC で取得したフォルダーから導入します。
 一括取得だけが別プロセスでネットワークに接続し、通常の処理プロセスは接続しません。
 同梱物と利用条件は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にまとめています（配布前に最新の条件を確認してください）。
 
-GitHub Actions（`.github/workflows/windows-package.yml`）は、試験をすべて通してからインストーラーを作り、成果物として保存します。
+GitHub Actions（`.github/workflows/windows-package.yml`）は、試験をすべて通してからポータブル版とインストーラーを作り、
+成果物 `LocalTranscript-Portable`・`LocalTranscript-Setup` として保存します。
 
 ## 未実装・確認が必要な点
 
 - **画面アプリ（`app/`）**: 骨組みです。Windows 実機での動作は未確認です（Linux でビルドと ViewModel の試験のみ実施）。
-- **配布物**: `packaging/build.ps1`（または GitHub Actions の `windows-package`）で、処理エンジンの exe 化・画面アプリ・インストーラーを作ります。詳細は下の「配布物の作成」を参照してください。
+- **配布物**: `packaging/build.ps1`（または GitHub Actions の `windows-package`）で、処理エンジンの exe 化・画面アプリ・ポータブル版・インストーラーを作ります。詳細は下の「配布物の作成」を参照してください。
 - **発話検出の担当**: 仕様では C# 側の ONNX Runtime で実行する案ですが、ここではエンジン側で実行しています（試験しやすく、C# 側は PCM を送るだけで済むため）。
 - **英→日翻訳モデル**: 仕様にある `opus-mt-en-jap` は聖書コーパスで学習されたモデルで、会議の訳には向かない可能性があります。第 1 段階の評価で `Helsinki-NLP/opus-tatoeba-en-ja` などと比較することを勧めます（設定 `mt_en_ja` で差し替えられます）。
 - **実モデルでの動作・性能**: 開発環境ではモデルを取得できなかったため、実際の whisper・OPUS-MT・Qwen3 は未検証です。性能目標（第 10 章）の測定も未実施です。

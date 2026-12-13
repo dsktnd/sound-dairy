@@ -2,6 +2,7 @@ using System.Windows;
 using LocalTranscript.App.Audio;
 using LocalTranscript.App.Services;
 using LocalTranscript.Core.Engine;
+using LocalTranscript.Core.Services;
 using LocalTranscript.Core.ViewModels;
 
 namespace LocalTranscript.App;
@@ -24,8 +25,10 @@ public partial class App : System.Windows.Application
             return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
         }
 
+        // ポータブル版: exe と同じフォルダーに portable.txt があれば、データをそのフォルダーの data\ に置く
+        var portable = PortableMode.Resolve(AppContext.BaseDirectory);
         var options = EngineLaunchOptions.Resolve(AppContext.BaseDirectory, Arg("--python"),
-            args.Contains("--demo"), Arg("--home"));
+            args.Contains("--demo"), Arg("--home") ?? portable.Home);
         _engine = new EngineClient(options);
         var dialogs = new WpfDialogs();
         var vm = new MainViewModel(_engine, new WasapiAudioDevices(), dialogs, new WpfDispatcher(),
@@ -40,10 +43,12 @@ public partial class App : System.Windows.Application
             dialogs.ShowError("処理プロセスの終了",
                 "文字起こしの処理プロセスが終了しました。確定済みの本文は保存されています。" + tail);
         });
+        if (portable.IsPortable) window.Title += "（ポータブル版）";
         try
         {
             var ready = await _engine.StartAsync(TimeSpan.FromSeconds(60));
             await vm.InitializeAsync(ready);
+            vm.Notice = portable.Warning ?? portable.Describe();
         }
         catch (Exception ex)
         {

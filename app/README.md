@@ -31,7 +31,8 @@ dotnet run --project src/LocalTranscript.App -- --python ..\.venv\Scripts\python
 ```
 
 起動引数: `--python <パス>`（使う Python）、`--demo`、`--home <データの場所>`。
-配布版（インストーラー）では同梱の `engine\sound-dairy-engine.exe` を使うため、`--python` は不要です。作り方はリポジトリ直下の README「配布物の作成」を参照してください。
+exe と同じフォルダーに `portable.txt` があればポータブル版として動き、データを `data\` に置きます（`--home` が優先）。
+配布版（ポータブル版・インストーラー）では同梱の `engine\sound-dairy-engine.exe` を使うため、`--python` は不要です。作り方はリポジトリ直下の README「配布物の作成」を参照してください。
 
 ## 画面と仕様の対応
 

@@ -10,6 +10,7 @@ public sealed class MainViewModel : ObservableObject
     private readonly IUiDispatcher _ui;
     private string _engineStatus = "処理プロセスを起動しています…";
     private int _selectedTab;
+    private string _notice = "";
 
     public MainViewModel(IEngine engine, IAudioDevices devices, IDialogs dialogs, IUiDispatcher ui,
         IModelDownloader downloader)
@@ -46,6 +47,9 @@ public sealed class MainViewModel : ObservableObject
     public const int ModelsTab = 4;
 
     public string EngineStatus { get => _engineStatus; set => Set(ref _engineStatus, value); }
+
+    /// <summary>データの保存場所など、常に表示しておく案内（ポータブル版）。</summary>
+    public string Notice { get => _notice; set => Set(ref _notice, value); }
     public int SelectedTab { get => _selectedTab; set => Set(ref _selectedTab, value); }
 
     /// <summary>処理プロセスの起動後に呼ぶ。</summary>
