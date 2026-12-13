@@ -25,7 +25,7 @@
 
 ## ポータブル版（インストール不要）
 
-1. GitHub Actions の `windows-package` の実行結果から成果物 **LocalTranscript-Portable** をダウンロードする
+1. GitHub の [Releases](../../releases) から **LocalTranscript-Portable-<版>.zip** をダウンロードする
    （手元で作る場合は `build\portable\LocalTranscript-Portable-<版>.zip`）
 2. zip を右クリック →「プロパティ」→「許可する」にチェック（Windows の警告を減らすため）
 3. デスクトップや USB メモリなど、**書き込める場所**に展開して `LocalTranscript.exe` を起動する
@@ -130,6 +130,13 @@ pwsh -File packaging\build.ps1        # → build\portable\LocalTranscript-Porta
 
 GitHub Actions（`.github/workflows/windows-package.yml`）は、試験をすべて通してからポータブル版とインストーラーを作り、
 成果物 `LocalTranscript-Portable`・`LocalTranscript-Setup` として保存します。
+`v` で始まるタグを push すると、ポータブル版の zip とインストーラーを GitHub のリリースページに公開します
+（0.x の間はプレリリース。説明文は `packaging/release-notes.md`）。
+
+```bash
+# 版を pyproject.toml の version と合わせてからタグを付ける
+git tag v0.2.0 && git push origin v0.2.0
+```
 
 ## 未実装・確認が必要な点
 

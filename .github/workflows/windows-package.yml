@@ -1,5 +1,6 @@
 # Windows 用の配布物（処理エンジンの exe・画面アプリ・インストーラー）を作る。
 # 試験をすべて通してから packaging/build.ps1 を実行し、ポータブル版（zip）とインストーラーを成果物として保存する。
+# v で始まるタグ（例: v0.2.0）を push すると、両方を GitHub のリリースページに公開する。
 name: windows-package
 
 on:
@@ -51,7 +52,10 @@ jobs:
 
       - name: 配布物の作成
         shell: pwsh
-        run: ./packaging/build.ps1 -Python python
+        run: |
+          # タグからの実行では、タグの版（v0.2.0 → 0.2.0）でファイル名と exe の版を付ける
+          $version = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME -replace '^v', '' } else { "" }
+          ./packaging/build.ps1 -Python python -Version $version
 
       - uses: actions/upload-artifact@v4
         with:
@@ -68,3 +72,47 @@ jobs:
           path: build/installer/*.exe
           if-no-files-found: error
           retention-days: 14
+
+      # リリース用（タグのときだけ）。zip とインストーラーそのものを次のジョブへ渡す
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: release-files
+          path: |
+            build/portable/*.zip
+            build/installer/*.exe
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  release:
+    needs: package
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    # リリースの作成だけに書き込み権限を与える（ビルドするジョブは読み取りのみ）
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release
+
+      - name: リリースを作成
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          ls -la release release/*/ || true
+          sed "s/{VERSION}/${version}/g" packaging/release-notes.md > notes.md
+          files=$(find release -type f \( -name '*.zip' -o -name '*.exe' \))
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $files --clobber
+          else
+            # 0.x の間は試作版（プレリリース）として公開する
+            prerelease=""; case "$version" in 0.*) prerelease="--prerelease";; esac
+            gh release create "$TAG" $files --title "Local Transcript ${version}" --notes-file notes.md $prerelease --verify-tag
+          fi
