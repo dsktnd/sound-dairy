@@ -208,3 +208,40 @@ def test_summary_written_after_section_close(make_engine):
     assert "AI生成・要確認" in text and "## 決定事項" in text
     assert "](001_transcript.md#u-" in text  # 時刻から本文へ移動できる
     assert "99:99:99" not in text  # 本文にない時刻は捨てる
+
+
+def test_burst_delivery_without_timestamps_is_not_split(make_engine):
+    """取得側の遅れで音声がまとめて届いても、1 つの発話として扱う。"""
+    e = make_engine()
+    clock, mono = manual_clock()
+    s = e.start_live("mic", ticker=False, clock=clock)
+    audio = np.concatenate([silence(0.5), tone(2), silence(1.5)])
+    mono.t = 4.0  # 4 秒分がまとめて届く
+    for i in range(0, len(audio), 1600):
+        s.feed("mic", audio[i:i + 1600])
+    s._asr.join(5)
+    info = e.stop_live()
+    utts = e.store.utterances(info["record_id"])
+    # 最初のブロックの到着時刻（4.0 - 0.1 秒）を起点に、以降はサンプル数で連続させる
+    assert len(utts) == 1 and utts[0]["t_start"] == pytest.approx(3.9 + 0.5, abs=0.1)
+
+
+def test_missing_audio_without_timestamps_resyncs_to_clock(make_engine):
+    """ループバックは再生音がない間は届かない。その間も時計は進む。"""
+    e = make_engine()
+    clock, mono = manual_clock()
+    s = e.start_live("pc", ticker=False, clock=clock)
+    for _ in range(10):
+        mono.t += 0.1
+        s.feed("pc", silence(0.1))
+    mono.t = 30.0  # 29 秒間なにも届かない
+    for i in range(30):
+        mono.t += 0.1
+        s.feed("pc", tone(0.1, 0.3) if i < 20 else silence(0.1))
+    for _ in range(20):
+        mono.t += 0.1
+        s.feed("pc", silence(0.1))
+    s._asr.join(5)
+    info = e.stop_live()
+    u = e.store.utterances(info["record_id"])[0]
+    assert u["t_start"] == pytest.approx(30.0, abs=0.3)

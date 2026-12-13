@@ -5,3 +5,8 @@ __pycache__/
 build/
 dist/
 transcripts/
+bin/
+obj/
+*.user
+.vs/
+TestResults/

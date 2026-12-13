@@ -2,7 +2,8 @@
 
 「Windows 文字起こし・日英翻訳アプリ 機能・動作仕様書 v0.1」の **処理エンジン（Python 側）** です。
 仕様書 DEV-01 の構成のうち「別プロセスで実行する文字起こし・翻訳・要約・記録」を担当し、
-画面アプリ（C#／WPF）からは標準入出力の JSON Lines で操作します。試作・検証用の CLI も付属します。
+画面アプリ（C#／WPF）からは標準入出力の JSON Lines で操作します。画面アプリの骨組みは [`app/`](app/README.md) にあります。
+試作・検証用の CLI も付属します。
 
 音声や本文を外部に送りません。初回のモデル準備後は、ネット接続なしで動作します（F-05）。
 
@@ -77,11 +78,13 @@ sound-dairy config interval_min=30 vad.start_threshold=0.5
 {"id":2,"cmd":"pause"}  {"id":3,"cmd":"resume"}  {"id":4,"cmd":"mute","source":"pc","on":true}
 {"id":5,"cmd":"stop_live"}
 {"id":6,"cmd":"add_file","path":"C:\\rec\\a.m4a","direction":"auto"}
-// ほかに set_direction, input_lost, input_restored, check_file, cancel_file, history,
+// ほかに record（履歴の詳細）, settings_get, settings_set, status, set_direction, input_lost, input_restored, check_file, cancel_file, history,
 //       retranslate, rerun_summary, export, delete_preview, delete, shutdown
 ```
 
-主なイベント: `level`（入力ごとの音量・検出状態）、`interim`（認識中）、`final`、`translation`（`provisional: true` は暫定）、
+`sound-dairy serve --demo` はモデルなしで動くデモです（画面の開発・結合試験用）。
+
+主なイベント: `clock`（経過時間・区間・次の区切りまで）、`level`（入力ごとの音量・検出状態）、`interim`（認識中）、`final`、`translation`（`provisional: true` は暫定）、
 `translation_failed`、`section_closed`、`summary_done`／`summary_failed`／`summary_held`、`progress`、`delay`、`state`、`record_finished`、`error`
 
 ## 試験
@@ -96,7 +99,8 @@ T01 破損ファイル、T05 翻訳障害、T09 要約失敗・異常終了か�
 
 ## 未実装・確認が必要な点
 
-- **画面（C#／WPF）、WASAPI での取得、タスクトレイ、配布用パッケージ**: 未実装です。このリポジトリは処理プロセスのみです。
+- **画面アプリ（`app/`）**: 骨組みです。Windows 実機での動作は未確認です（Linux でビルドと ViewModel の試験のみ実施）。
+- **配布用パッケージ**: 処理エンジンの exe 化（同梱）とインストーラーは未着手です。
 - **発話検出の担当**: 仕様では C# 側の ONNX Runtime で実行する案ですが、ここではエンジン側で実行しています（試験しやすく、C# 側は PCM を送るだけで済むため）。
 - **英→日翻訳モデル**: 仕様にある `opus-mt-en-jap` は聖書コーパスで学習されたモデルで、会議の訳には向かない可能性があります。第 1 段階の評価で `Helsinki-NLP/opus-tatoeba-en-ja` などと比較することを勧めます（設定 `mt_en_ja` で差し替えられます）。
 - **実モデルでの動作・性能**: 開発環境ではモデルを取得できなかったため、実際の whisper・OPUS-MT・Qwen3 は未検証です。性能目標（第 10 章）の測定も未実施です。

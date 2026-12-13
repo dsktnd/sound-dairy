@@ -1,0 +1,124 @@
+<UserControl x:Class="LocalTranscript.App.Views.LiveView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- UI-01: 1 画面で入力確認から終了まで操作する -->
+    <DockPanel Margin="8">
+        <!-- 上部: 記録名・入力モード・翻訳方向・機器・入力ごとの音量と検出状態 -->
+        <StackPanel DockPanel.Dock="Top">
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                <TextBlock Text="記録名" Style="{StaticResource Caption}" />
+                <TextBox Text="{Binding RecordName, UpdateSourceTrigger=PropertyChanged}" Width="240" Margin="0,0,12,0"
+                         IsEnabled="{Binding IsIdle}" />
+                <TextBlock Text="入力モード" Style="{StaticResource Caption}" />
+                <ComboBox ItemsSource="{Binding Modes}" SelectedItem="{Binding Mode}" IsEnabled="{Binding IsIdle}" />
+                <TextBlock Text="状態" Style="{StaticResource Caption}" />
+                <TextBlock Text="{Binding State}" FontWeight="Bold" VerticalAlignment="Center" />
+            </StackPanel>
+            <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="220" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="160" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition />
+                    <RowDefinition />
+                </Grid.RowDefinitions>
+                <!-- マイク -->
+                <TextBlock Grid.Row="0" Text="マイク" Style="{StaticResource Caption}" Width="56" />
+                <ComboBox Grid.Row="0" Grid.Column="1" ItemsSource="{Binding Microphones}" SelectedItem="{Binding MicDevice}"
+                          IsEnabled="{Binding IsIdle}" Visibility="{Binding Mic.Enabled, Converter={StaticResource VisibleWhen}}" />
+                <ComboBox Grid.Row="0" Grid.Column="2" ItemsSource="{Binding Directions}" SelectedItem="{Binding MicDirection}"
+                          Visibility="{Binding Mic.Enabled, Converter={StaticResource VisibleWhen}}" />
+                <ProgressBar Grid.Row="0" Grid.Column="3" Value="{Binding Mic.Level, Mode=OneWay}" Maximum="1" Height="12"
+                             Margin="0,0,8,0" Visibility="{Binding Mic.Enabled, Converter={StaticResource VisibleWhen}}" />
+                <TextBlock Grid.Row="0" Grid.Column="4" Text="{Binding Mic.State}" VerticalAlignment="Center"
+                           Visibility="{Binding Mic.Enabled, Converter={StaticResource VisibleWhen}}" />
+                <ToggleButton Grid.Row="0" Grid.Column="5" Content="ミュート" Command="{Binding MuteMicCommand}"
+                              IsChecked="{Binding Mic.Muted, Mode=OneWay}" Padding="8,2"
+                              Visibility="{Binding Mic.Enabled, Converter={StaticResource VisibleWhen}}" />
+                <!-- PC 音声 -->
+                <TextBlock Grid.Row="1" Text="PC音声" Style="{StaticResource Caption}" Width="56" />
+                <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding Speakers}" SelectedItem="{Binding PcDevice}"
+                          IsEnabled="{Binding IsIdle}" Margin="0,4,12,0"
+                          Visibility="{Binding Pc.Enabled, Converter={StaticResource VisibleWhen}}" />
+                <ComboBox Grid.Row="1" Grid.Column="2" ItemsSource="{Binding Directions}" SelectedItem="{Binding PcDirection}"
+                          Margin="0,4,12,0" Visibility="{Binding Pc.Enabled, Converter={StaticResource VisibleWhen}}" />
+                <ProgressBar Grid.Row="1" Grid.Column="3" Value="{Binding Pc.Level, Mode=OneWay}" Maximum="1" Height="12"
+                             Margin="0,4,8,0" Visibility="{Binding Pc.Enabled, Converter={StaticResource VisibleWhen}}" />
+                <TextBlock Grid.Row="1" Grid.Column="4" Text="{Binding Pc.State}" VerticalAlignment="Center" Margin="0,4,0,0"
+                           Visibility="{Binding Pc.Enabled, Converter={StaticResource VisibleWhen}}" />
+                <ToggleButton Grid.Row="1" Grid.Column="5" Content="ミュート" Command="{Binding MutePcCommand}"
+                              IsChecked="{Binding Pc.Muted, Mode=OneWay}" Padding="8,2" Margin="0,4,0,0"
+                              Visibility="{Binding Pc.Enabled, Converter={StaticResource VisibleWhen}}" />
+            </Grid>
+            <TextBlock Foreground="#7A5A00" TextWrapping="Wrap" Margin="0,0,0,6"
+                       Visibility="{Binding Pc.Enabled, Converter={StaticResource VisibleWhen}}"
+                       Text="PC再生音は出力機器単位で取り込みます（通知や別アプリの音も含まれます）。マイクは会議アプリのミュートとは独立して動作します。両方を使う場合はヘッドセットを推奨します。" />
+
+            <!-- 操作欄: 開始・一時停止／再開・停止、経過時間・区間・次の区切りまで -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                <Button Content="開始" Command="{Binding StartCommand}" FontWeight="Bold" />
+                <Button Content="{Binding PauseResumeLabel}" Command="{Binding PauseResumeCommand}" />
+                <Button Content="停止" Command="{Binding StopCommand}" />
+                <Button Content="{Binding TestLabel}" Command="{Binding TestDevicesCommand}" Margin="12,0,6,0" />
+                <Button Content="機器を再読込" Command="{Binding RefreshDevicesCommand}" />
+                <TextBlock Text="{Binding Elapsed}" FontSize="16" FontFamily="Consolas" VerticalAlignment="Center" Margin="16,0,12,0" />
+                <TextBlock Text="{Binding Section}" VerticalAlignment="Center" Margin="0,0,12,0" />
+                <TextBlock Text="{Binding Remaining}" VerticalAlignment="Center" Foreground="#555" />
+                <TextBlock Text="表示" Style="{StaticResource Caption}" Margin="16,0,6,0" />
+                <ComboBox ItemsSource="{Binding Transcript.DisplayChoices}" SelectedItem="{Binding Transcript.DisplayChoice}" />
+            </StackPanel>
+        </StackPanel>
+
+        <!-- 下部: 保存先・直近の保存時刻・処理遅延・エラー、最新へ・全文をコピー・保存先を開く -->
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="LatestButton" Content="最新へ" Click="OnLatest" Visibility="Collapsed" />
+                <Button Content="全文をコピー" Command="{Binding CopyAllCommand}" />
+                <Button Content="保存先を開く" Command="{Binding OpenFolderCommand}" Margin="0" />
+            </StackPanel>
+            <StackPanel>
+                <TextBlock>
+                    <Run Text="保存先 " Foreground="#666" /><Run Text="{Binding SaveFolder, Mode=OneWay}" />
+                    <Run Text="　直近の保存 " Foreground="#666" /><Run Text="{Binding LastSaved, Mode=OneWay}" />
+                    <Run Text="　" /><Run Text="{Binding Delay, Mode=OneWay}" Foreground="#B35C00" />
+                    <Run Text="　" /><Run Text="{Binding SummaryStatus, Mode=OneWay}" Foreground="#555" />
+                </TextBlock>
+                <TextBlock Text="{Binding LastError}" Foreground="#C00" TextWrapping="Wrap"
+                           Visibility="{Binding LastError, Converter={StaticResource VisibleWhen}}" />
+            </StackPanel>
+        </DockPanel>
+
+        <!-- 本文: 時刻・入力元・原文・訳文 -->
+        <Border BorderBrush="#DDD" BorderThickness="1">
+            <ScrollViewer x:Name="Scroller" VerticalScrollBarVisibility="Auto" ScrollChanged="OnScrollChanged">
+                <ItemsControl ItemsSource="{Binding Transcript.Lines}" Margin="8,4">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Margin="0,4">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{Binding Time}" FontFamily="Consolas" Foreground="#555" Margin="0,0,8,0" />
+                                    <TextBlock Text="{Binding SourceLabel}" FontWeight="SemiBold" Margin="0,0,8,0" />
+                                    <TextBlock Text="{Binding Status}" Style="{StaticResource Badge}" />
+                                    <TextBlock Text="言語要確認" Style="{StaticResource Badge}"
+                                               Visibility="{Binding LanguageUncertain, Converter={StaticResource VisibleWhen}}" />
+                                </StackPanel>
+                                <TextBlock Text="{Binding Text}" TextWrapping="Wrap" Margin="16,2,0,0"
+                                           Visibility="{Binding DataContext.Transcript.ShowOriginal, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource VisibleWhen}}" />
+                                <StackPanel Orientation="Horizontal" Margin="16,2,0,0"
+                                            Visibility="{Binding DataContext.Transcript.ShowTranslation, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource VisibleWhen}}">
+                                    <TextBlock Text="{Binding Translation}" TextWrapping="Wrap" Foreground="#1F4E8C" MaxWidth="900" />
+                                    <TextBlock Text="{Binding TranslationStatus}" Style="{StaticResource Badge}" />
+                                </StackPanel>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+        </Border>
+    </DockPanel>
+</UserControl>

@@ -207,3 +207,39 @@ def test_serve_protocol(tmp_path):
     assert ok[3]["result"][0]["name"] == "会議"
     assert any(e["type"] == "final" for e in evs)
     assert any(e["type"] == "error" and e["id"] == 4 for e in evs)
+
+
+def test_record_detail_and_settings(make_engine, tmp_path):
+    e = make_engine()
+    wav = write_wav(tmp_path / "a.wav", np.concatenate([silence(1), tone(2), silence(2)]))
+    r = e.add_file(str(wav), wait=True)
+    e.summaries.wait_idle(5)
+    d = e.record_detail(r["record_id"])
+    assert d["sections"][0]["summary"]["要点"] and d["utterances"][0]["translation"]
+    assert d["utterances"][0]["time"] == "00:00:00"  # 0.992 秒開始（フレーム単位）
+    s = e.update_settings({"interval_min": 30, "vad.start_threshold": 0.5, "mic_direction": "ja-en"})
+    assert s["interval_min"] == 30 and s["vad"]["start_threshold"] == 0.5
+    with pytest.raises(ValueError):
+        e.update_settings({"interval_min": 0})
+    assert e.settings.interval_min == 30  # 不正な値は反映しない
+    assert json.loads((tmp_path / "home" / "settings.json").read_text())["mic_direction"] == "ja-en"
+
+
+def test_demo_serve_via_cli(tmp_path):
+    """C# から起動するのと同じ方法（別プロセス・UTF-8）でデモエンジンを動かす。"""
+    import os
+    import sys
+
+    pcm = (np.concatenate([silence(0.5), tone(2), silence(1.5)]) * 32767).astype("<i2")
+    lines = [json.dumps({"id": 1, "cmd": "start_live", "mode": "mic", "name": "日本語の記録"}, ensure_ascii=False)]
+    lines += [json.dumps({"cmd": "audio", "source": "mic", "t": i / 16000,
+                          "pcm16": base64.b64encode(pcm[i:i + 1600].tobytes()).decode()})
+              for i in range(0, len(pcm), 1600)]
+    lines += [json.dumps({"id": 2, "cmd": "stop_live"}), json.dumps({"id": 3, "cmd": "shutdown"})]
+    env = dict(os.environ, SOUND_DAIRY_HOME=str(tmp_path / "h"))
+    p = subprocess.run([sys.executable, "-m", "sound_dairy", "serve", "--demo"], input="\n".join(lines) + "\n",
+                       capture_output=True, text=True, encoding="utf-8", env=env, timeout=60)
+    evs = [json.loads(x) for x in p.stdout.splitlines()]
+    finals = [x for x in evs if x["type"] == "final"]
+    assert finals and finals[0]["text"].startswith("（デモ）")
+    assert any(x["type"] == "ok" and x["id"] == 2 for x in evs)

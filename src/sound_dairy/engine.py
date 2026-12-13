@@ -303,6 +303,52 @@ class Engine:
         self.store.delete_record(rec.id)
         return files
 
+    # --- 画面用 ---
+    def record_detail(self, record_id: str) -> dict:
+        """履歴画面（UI-03）用。区間ごとの本文・対訳・要約をまとめて返す。"""
+        from .settings import SOURCE_LABELS
+
+        rec = self.store.record(record_id)
+        utts = self.store.utterances(rec.id)
+        return {
+            "id": rec.id, "name": rec.name, "kind": rec.kind, "status": rec.status,
+            "created_at": rec.created_at, "folder": rec.folder, "message": rec.message,
+            "source_path": rec.source_path, "duration": rec.duration,
+            "sections": [{
+                "idx": s["idx"], "t_start": s["t_start"], "t_end": s["t_end"],
+                "range": self.writer.section_range(rec, s["t_start"], s["t_end"]),
+                "note": s["note"], "summary_status": s["summary_status"],
+                "summary": json.loads(s["summary_json"]) if s["summary_json"] else None,
+                "summary_error": s["summary_error"],
+            } for s in self.store.sections(rec.id)],
+            "utterances": [{
+                "id": u["id"], "section": u["section"], "source": u["source"],
+                "source_label": SOURCE_LABELS.get(u["source"], u["source"]),
+                "time": self.writer.time_label(rec, u), "t_start": u["t_start"],
+                "text": u["text"], "language": u["language"],
+                "language_uncertain": bool(u["lang_uncertain"]),
+                "translation": u["tr_text"], "translation_status": u["tr_status"],
+            } for u in utts],
+        }
+
+    def settings_dict(self) -> dict:
+        from dataclasses import asdict
+
+        d = asdict(self.settings)
+        d["records_path"] = str(self.settings.records_path())
+        return d
+
+    def update_settings(self, values: dict) -> dict:
+        """設定の変更は保存し、次回の開始時から反映する（TM-01）。"""
+        import copy
+
+        s = copy.deepcopy(self.settings)
+        for k, v in values.items():
+            s.set_value(k, "" if v is None else str(v))
+        s.save(self.root / "settings.json")
+        self.settings = s
+        return self.settings_dict()
+
     # --- 復旧 ---
     def recover(self) -> List[str]:
         """異常終了した記録の確定済み本文を出力し直し、「未完了」とする。"""
@@ -344,6 +390,10 @@ def serve(engine_factory: Callable[[Callable[[dict], None]], Engine], stdin=None
 
     音声: {"cmd":"audio","source":"mic","pcm16":"<base64 16kHz mono int16 LE>"}
     """
+    if stdin is None:
+        # Windows の既定（cp932）ではなく UTF-8 でやり取りする
+        sys.stdin.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8")
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     out_lock = threading.Lock()
@@ -425,6 +475,18 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         return [str(p) for p in engine.delete_preview(m["record_id"])]
     if cmd == "delete":
         return [str(p) for p in engine.delete(m["record_id"])]
+    if cmd == "record":
+        return engine.record_detail(m["record_id"])
+    if cmd == "settings_get":
+        return engine.settings_dict()
+    if cmd == "settings_set":
+        return engine.update_settings(m.get("values") or {})
+    if cmd == "status":
+        live = engine.live
+        return {"live": live.state if live else "stopped",
+                "file": engine.file_job.pipeline.record.id if engine.file_job else None,
+                "queued_files": len(engine._file_queue),
+                "pending_summaries": engine.store.pending_summaries()}
     if cmd == "shutdown":
         return None
     raise ValueError(f"不明なコマンド: {cmd}")

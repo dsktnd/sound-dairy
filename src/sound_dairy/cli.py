@@ -121,7 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("devices", help="入力機器の一覧（試作）")
     p = sub.add_parser("config", help="設定の表示・変更（例: interval_min=30 vad.start_threshold=0.5）")
     p.add_argument("assign", nargs="*")
-    sub.add_parser("serve", help="画面アプリ用の処理プロセスとして起動（標準入出力の JSON Lines）")
+    p = sub.add_parser("serve", help="画面アプリ用の処理プロセスとして起動（標準入出力の JSON Lines）")
+    p.add_argument("--demo", action="store_true", help="モデルなしで動くデモ（画面の開発・試験用）")
     return ap
 
 
@@ -381,7 +382,12 @@ def cmd_config(args) -> int:
 def cmd_serve(args) -> int:
     from .engine import Engine, serve
 
-    return serve(lambda emit: Engine(load_settings(args), emit=emit))
+    kw = {}
+    if args.demo:
+        from .demo import demo_factories
+
+        kw = demo_factories()
+    return serve(lambda emit: Engine(load_settings(args), emit=emit, **kw))
 
 
 COMMANDS = {

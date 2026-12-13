@@ -134,6 +134,7 @@ class LiveSession:
         self._delayed = False
         self._ok_since: Optional[float] = None
         self._last_level: Dict[str, float] = {}
+        self._last_clock = -1
         self._asr = Worker("asr", self._asr_job)
         self._tr = Worker("translate", self._tr_job)
         self._stop_ticker = threading.Event()
@@ -205,10 +206,14 @@ class LiveSession:
         if self.state != "listening" or self.muted.get(source) or self.lost.get(source):
             return
         samples = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if t_start is None:
-            t_start = max(0.0, self.clock.now() - len(samples) / SAMPLE_RATE)
         with self._feed_locks[source]:
             seg = self.segmenters[source]
+            if t_start is None:
+                # 時刻の指定がなければサンプル数で連続させる。まとめて届いても（取得側の遅れ）発話を
+                # 分断しない。時計より 0.5 秒以上遅れている（音声が届かなかった）ときだけ時計に合わせる。
+                est = max(0.0, self.clock.now() - len(samples) / SAMPLE_RATE)
+                expected = seg.now if seg.started else est
+                t_start = est if est - expected > Segmenter.GAP_SEC else expected
             seg.feed(samples, t_start)
         self._level(source, samples, seg)
 
@@ -319,6 +324,13 @@ class LiveSession:
             return
         now = self.clock.now()
         self.pipeline.close_until(now, self.open_start())
+        if int(now) != self._last_clock:
+            self._last_clock = int(now)
+            interval = self.pipeline.interval
+            self.emit({"type": "clock", "elapsed": round(now, 1),
+                       "section": int(now // interval) + 1,
+                       "remaining": round(interval - now % interval, 1),
+                       "delay": round(self.delay_sec(now), 1)})
         # 処理の遅れ（DEV-02）
         delay = self.delay_sec(now)
         if delay > self.DELAY_HOLD_SEC and not self._delayed:

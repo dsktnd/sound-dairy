@@ -123,6 +123,10 @@ class Segmenter:
         return self._start if self.in_speech else None
 
     @property
+    def started(self) -> bool:
+        return self._t_pending is not None
+
+    @property
     def now(self) -> float:
         return (self._t_pending or 0.0) + len(self._pending) / SAMPLE_RATE
 
