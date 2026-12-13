@@ -130,13 +130,11 @@ pwsh -File packaging\build.ps1        # → build\portable\LocalTranscript-Porta
 
 GitHub Actions（`.github/workflows/windows-package.yml`）は、試験をすべて通してからポータブル版とインストーラーを作り、
 成果物 `LocalTranscript-Portable`・`LocalTranscript-Setup` として保存します。
-`v` で始まるタグを push すると、ポータブル版の zip とインストーラーを GitHub のリリースページに公開します
+ポータブル版の zip とインストーラーを GitHub のリリースページに公開するには、次のどちらかを行います
 （0.x の間はプレリリース。説明文は `packaging/release-notes.md`）。
 
-```bash
-# 版を pyproject.toml の version と合わせてからタグを付ける
-git tag v0.2.0 && git push origin v0.2.0
-```
+- GitHub の Actions →「windows-package」→「Run workflow」で、「公開する版」に `0.2.0` のように入力して実行する（タグ `v0.2.0` も作られます）
+- `v` で始まるタグを push する（`git tag v0.2.0 && git push origin v0.2.0`）
 
 ## 未実装・確認が必要な点
 

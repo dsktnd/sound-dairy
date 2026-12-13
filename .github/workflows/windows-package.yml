@@ -1,10 +1,17 @@
 # Windows 用の配布物（処理エンジンの exe・画面アプリ・インストーラー）を作る。
 # 試験をすべて通してから packaging/build.ps1 を実行し、ポータブル版（zip）とインストーラーを成果物として保存する。
-# v で始まるタグ（例: v0.2.0）を push すると、両方を GitHub のリリースページに公開する。
+# 次のどちらかで、両方を GitHub のリリースページに公開する。
+#  - Actions 画面で「Run workflow」を押し、「公開する版」に 0.2.0 のように入力する（タグ v0.2.0 も作られる）
+#  - v で始まるタグ（例: v0.2.0）を push する
 name: windows-package
 
 on:
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: "公開する版（例: 0.2.0）。空欄ならビルドだけ行い、リリースは作らない"
+        required: false
+        default: ""
   push:
     tags: ["v*"]
     branches: ["main", "claude/**"]
@@ -19,6 +26,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # 公開する版（タグ v0.2.0 または手動実行の入力 0.2.0 → 0.2.0）。空ならリリースしない
+  RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_version }}
 
 jobs:
   package:
@@ -53,9 +64,8 @@ jobs:
       - name: 配布物の作成
         shell: pwsh
         run: |
-          # タグからの実行では、タグの版（v0.2.0 → 0.2.0）でファイル名と exe の版を付ける
-          $version = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME -replace '^v', '' } else { "" }
-          ./packaging/build.ps1 -Python python -Version $version
+          # 公開するときは、その版でファイル名と exe の版を付ける（空なら pyproject.toml の版）
+          ./packaging/build.ps1 -Python python -Version ($env:RELEASE_VERSION -replace '^v', '')
 
       - uses: actions/upload-artifact@v4
         with:
@@ -75,7 +85,7 @@ jobs:
 
       # リリース用（タグのときだけ）。zip とインストーラーそのものを次のジョブへ渡す
       - uses: actions/upload-artifact@v4
-        if: github.ref_type == 'tag'
+        if: env.RELEASE_VERSION != ''
         with:
           name: release-files
           path: |
@@ -87,7 +97,7 @@ jobs:
 
   release:
     needs: package
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || inputs.release_version != ''
     runs-on: ubuntu-latest
     # リリースの作成だけに書き込み権限を与える（ビルドするジョブは読み取りのみ）
     permissions:
@@ -103,9 +113,12 @@ jobs:
       - name: リリースを作成
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
-          version="${TAG#v}"
+          version="${RELEASE_VERSION#v}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "版の書き方が正しくありません: $version（例: 0.2.0）"; exit 1
+          fi
+          TAG="v${version}"
           ls -la release release/*/ || true
           sed "s/{VERSION}/${version}/g" packaging/release-notes.md > notes.md
           files=$(find release -type f \( -name '*.zip' -o -name '*.exe' \))
@@ -114,5 +127,7 @@ jobs:
           else
             # 0.x の間は試作版（プレリリース）として公開する
             prerelease=""; case "$version" in 0.*) prerelease="--prerelease";; esac
-            gh release create "$TAG" $files --title "Local Transcript ${version}" --notes-file notes.md $prerelease --verify-tag
+            # タグがなければ、この実行のコミットに作る
+            gh release create "$TAG" $files --title "Local Transcript ${version}" --notes-file notes.md $prerelease \
+              --target "$GITHUB_SHA"
           fi
