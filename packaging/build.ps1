@@ -127,11 +127,15 @@ if (-not $SkipPortable) {
     Copy-Item (Join-Path $App "*") $Portable -Recurse -Exclude "THIRD_PARTY_NOTICES.txt"
     Copy-Item packaging\portable\portable.txt $Portable
     Copy-Item packaging\portable\README.txt (Join-Path $Portable "はじめにお読みください.txt")
-    # 展開したフォルダーで、処理エンジンが同梱モデルを見つけられ、data\ に書き込めることを確かめる
-    $env:SOUND_DAIRY_HOME = Join-Path $Portable "data"
-    Run (Join-Path $Portable "engine\sound-dairy-engine.exe") @("selftest")
+    # 展開後と同じ配置で、処理エンジンが起動し同梱モデルを見つけられることを確かめる
+    $PortableData = Join-Path $Portable "data"
+    $env:SOUND_DAIRY_HOME = $PortableData
+    $out = & (Join-Path $Portable "engine\sound-dairy-engine.exe") selftest
+    $out | Write-Host
     Remove-Item Env:\SOUND_DAIRY_HOME
-    Remove-Item (Join-Path $Portable "data") -Recurse -Force
+    if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "ポータブル版で同梱の翻訳モデルが見つかりません" }
+    # 試験で作られたものは配布物に含めない（data\ は初回起動時に作る）
+    if (Test-Path $PortableData) { Remove-Item $PortableData -Recurse -Force }
     $Zip = Join-Path $PortableRoot "LocalTranscript-Portable-$Version.zip"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     # フォルダーごと入れる（展開すると LocalTranscript\ ができる）
