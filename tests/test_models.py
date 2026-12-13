@@ -54,3 +54,20 @@ def test_serve_models_command(make_engine, tmp_path):
     src = tmp_path / "src"
     make_opus(src / "opus-mt-ja-en")
     assert _dispatch(e, "models_import", {"path": str(src)}) == ["ja-en"]
+
+
+def test_bundled_models_found_next_to_embedded_python(tmp_path, monkeypatch):
+    """配布版: <配置先>/engine/python.exe と目印があれば <配置先>/models を同梱モデルとして使う。"""
+    import sys
+
+    from sound_dairy.settings import BUNDLE_MARKER, bundled_models_path
+
+    monkeypatch.delenv("SOUND_DAIRY_BUNDLED_MODELS", raising=False)
+    engine = tmp_path / "LocalTranscript" / "engine"
+    engine.mkdir(parents=True)
+    exe = engine / "python.exe"
+    exe.write_bytes(b"")
+    monkeypatch.setattr(sys, "executable", str(exe))
+    assert bundled_models_path() is None  # 目印がなければ開発環境とみなす
+    (engine / BUNDLE_MARKER).write_text("")
+    assert bundled_models_path() == (tmp_path / "LocalTranscript" / "models").resolve()

@@ -11,7 +11,7 @@ public interface IModelDownloader
 }
 
 /// <summary>
-/// `sound-dairy-engine models --download &lt;keys&gt;` を実行する。
+/// `python -m sound_dairy models --download &lt;keys&gt;` を実行する。
 /// 通常の処理プロセス（serve）はネットワークに接続しないため、取得だけを別プロセスに分ける（F-05, T10）。
 /// </summary>
 public sealed class ProcessModelDownloader(EngineLaunchOptions engine) : IModelDownloader

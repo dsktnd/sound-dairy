@@ -117,7 +117,8 @@ pwsh -File packaging\build.ps1        # → build\portable\LocalTranscript-Porta
                                       #   build\installer\LocalTranscript-Setup-<版>.exe
 ```
 
-1. 処理エンジンを PyInstaller で `engine\sound-dairy-engine.exe`（フォルダー形式）にまとめ、`selftest` で同梱ライブラリを確認
+1. 処理エンジンを Python 公式の埋め込み用配布物（PSF の署名付き `python.exe`）に入れて `engine\` を作り、`selftest` と画面アプリとの通信を確認。
+   独自の exe（PyInstaller など）を作らないため、Windows Defender に誤検出されにくい
 2. 翻訳モデル（OPUS-MT）を CTranslate2 形式に変換して同梱（変換に torch が必要なため、ビルド時に済ませる）
 3. 画面アプリを .NET ランタイム込みの exe 1 つとして発行
 4. ポータブル版の zip を作成（`portable.txt` と説明書を追加し、展開後のフォルダーで `selftest` を実行して確認）

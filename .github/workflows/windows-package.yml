@@ -40,7 +40,8 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          # 処理エンジンに同梱する Python（packaging/build.ps1 の -EmbedPython）と同じ 3.x にする
+          python-version: "3.12"
 
       - uses: actions/setup-dotnet@v4
         with:

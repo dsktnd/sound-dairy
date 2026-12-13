@@ -207,4 +207,23 @@ public class ModelsViewModelTests
         Assert.Equal(["-m", "sound_dairy", "models", "--download", "asr"], d.Arguments);
         Assert.Equal("/h", d.Environment["SOUND_DAIRY_HOME"]);
     }
+
+    [Fact]
+    public void Launch_options_prefer_bundled_python_only_with_marker()
+    {
+        var app = Directory.CreateTempSubdirectory("lt-app").FullName;
+        var engine = Directory.CreateDirectory(Path.Combine(app, "engine")).FullName;
+        File.WriteAllText(Path.Combine(engine, EngineLaunchOptions.BundledPythonName), "");
+        // 目印がなければ同梱扱いしない（たまたま置かれた python.exe を使わない）
+        Assert.False(EngineLaunchOptions.Resolve(app).IsBundled);
+
+        File.WriteAllText(Path.Combine(engine, EngineLaunchOptions.BundleMarker), "");
+        var o = EngineLaunchOptions.Resolve(app, demo: true);
+        Assert.True(o.IsBundled);
+        Assert.Equal(Path.Combine(engine, "python.exe"), o.FileName);
+        Assert.Equal(["-X", "utf8", "-m", "sound_dairy", "serve", "--demo"], o.Arguments);
+        Assert.Equal(["-X", "utf8", "-m", "sound_dairy", "models"], o.ForCommand("models").Arguments);
+        // 開発時に --python を指定したときはそちらを使う
+        Assert.False(EngineLaunchOptions.Resolve(app, "/py").IsBundled);
+    }
 }

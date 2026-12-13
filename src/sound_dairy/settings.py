@@ -53,16 +53,21 @@ def other_language(lang: str) -> str:
     return "en" if lang == "ja" else "ja"
 
 
-def bundled_models_path() -> Optional[Path]:
-    """インストーラーで同梱したモデルの場所（読み取り専用）。
+#: 配布版の engine フォルダー（Python 公式の埋め込み用配布物）に置く目印
+BUNDLE_MARKER = "sound-dairy-engine.txt"
 
-    配布版は <インストール先>/engine/sound-dairy-engine.exe なので、その 1 つ上の models。
+
+def bundled_models_path() -> Optional[Path]:
+    """配布版で同梱したモデルの場所（読み取り専用）。
+
+    配布版は <配置先>/engine/python.exe（隣に目印 sound-dairy-engine.txt）なので、その 1 つ上の models。
     """
     env = os.environ.get("SOUND_DAIRY_BUNDLED_MODELS")
     if env:
         return Path(env)
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent.parent / "models"
+    exe_dir = Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False) or (exe_dir / BUNDLE_MARKER).is_file():
+        return exe_dir.parent / "models"
     return None
 
 

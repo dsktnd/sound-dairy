@@ -3,9 +3,11 @@
   Windows 用の配布物を作る: 処理エンジン（exe 化）→ 画面アプリ → インストーラー。
 
 .DESCRIPTION
-  1. ビルド用の Python 環境を作り、処理エンジンと PyInstaller・llama-cpp-python を入れる
+  1. ビルド用の Python 環境（3.12）を作る
   2. 翻訳モデル（OPUS-MT）を CTranslate2 形式に変換する（torch が必要なため、ビルド時に済ませて同梱する）
-  3. PyInstaller で engine\ を作り、自己診断（selftest）を実行する
+  3. Python 公式の埋め込み用配布物（PSF の署名付き python.exe）に処理エンジンと依存ライブラリを入れて engine\ を作り、
+     自己診断（selftest）と画面アプリとの通信を確かめる。
+     独自の exe（PyInstaller など）を作らないので、Windows Defender に誤検出されにくい
   4. 画面アプリを自己完結型（.NET ランタイム込み）で発行する
   5. インストール不要のポータブル版（zip）を作る
   6. Inno Setup でインストーラーを作る
@@ -20,6 +22,8 @@
 param(
     [string]$Python = "python",
     [string]$Version = "",
+    # 処理エンジンに同梱する Python。ビルド用の Python と同じ 3.x にする（python.org が Windows 版を配布している版）
+    [string]$EmbedPython = "3.12.10",
     [switch]$SkipTranslationModels,
     [switch]$SkipPortable,
     [switch]$SkipInstaller
@@ -49,15 +53,23 @@ Step "ビルド用 Python 環境"
 $Venv = Join-Path $Build "venv"
 if (-not (Test-Path $Venv)) { Run $Python @("-m", "venv", $Venv) }
 $Py = Join-Path $Venv "Scripts\python.exe"
+$EmbedMinor = ($EmbedPython -split '\.')[0..1] -join '.'
+$BuildMinor = (& $Py -c "import sys; print('%d.%d' % sys.version_info[:2])").Trim()
+if ($BuildMinor -ne $EmbedMinor) {
+    throw "ビルド用の Python（$BuildMinor）と同梱する Python（$EmbedMinor）の版が違います。-Python で $EmbedMinor を指定してください"
+}
 Run $Py @("-m", "pip", "install", "--upgrade", "pip", "wheel")
-Run $Py @("-m", "pip", "install", ".", "pyinstaller>=6.6")
-# 要約（llama.cpp）。CPU 版のビルド済み wheel を優先し、なければソースからビルドする。
-& $Py -m pip install "llama-cpp-python>=0.3" --only-binary llama-cpp-python `
-    --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning "llama-cpp-python のビルド済み wheel がないため、ソースからビルドします（数分かかります）"
-    $env:CMAKE_ARGS = "-DGGML_NATIVE=OFF"
-    Run $Py @("-m", "pip", "install", "llama-cpp-python>=0.3")
+Run $Py @("-m", "pip", "install", ".")
+
+# 処理エンジンと要約（llama.cpp）を入れる。llama.cpp は CPU 版のビルド済み wheel を優先し、なければソースからビルドする。
+function Install-Engine([string[]]$target) {
+    & $Py -m pip install @target "." "llama-cpp-python>=0.3" --only-binary llama-cpp-python `
+        --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "llama-cpp-python のビルド済み wheel がないため、ソースからビルドします（数分かかります）"
+        $env:CMAKE_ARGS = "-DGGML_NATIVE=OFF"
+        Run $Py (@("-m", "pip", "install") + $target + @(".", "llama-cpp-python>=0.3"))
+    }
 }
 
 # --- 2. 翻訳モデルの変換（同梱用） ------------------------------------------------------
@@ -72,19 +84,61 @@ if (-not $SkipTranslationModels) {
     Remove-Item Env:\SOUND_DAIRY_HOME
 }
 
-# --- 3. 処理エンジンの exe 化 ---------------------------------------------------------
-Step "処理エンジン（PyInstaller）"
-$Pyi = Join-Path $Build "pyi"
-Run $Py @("-m", "PyInstaller", "packaging\engine\sound-dairy-engine.spec", "--noconfirm",
-    "--distpath", (Join-Path $Pyi "dist"), "--workpath", (Join-Path $Pyi "work"))
-$EngineDir = Join-Path $Pyi "dist\sound-dairy-engine"
-$EngineExe = Join-Path $EngineDir "sound-dairy-engine.exe"
+# --- 3. 処理エンジン（Python 公式の埋め込み用配布物） ------------------------------------
+Step "処理エンジン（Python $EmbedPython 埋め込み用配布物）"
+$EngineDir = Join-Path $Build "engine"
+if (Test-Path $EngineDir) { Remove-Item $EngineDir -Recurse -Force }
+$EmbedZip = Join-Path $Build "python-$EmbedPython-embed-amd64.zip"
+if (-not (Test-Path $EmbedZip)) {
+    Invoke-WebRequest -UseBasicParsing -OutFile $EmbedZip `
+        "https://www.python.org/ftp/python/$EmbedPython/python-$EmbedPython-embed-amd64.zip"
+}
+Expand-Archive $EmbedZip $EngineDir
+$EnginePy = Join-Path $EngineDir "python.exe"
+# 改ざんされていないこと（Python Software Foundation の有効な署名）を確かめる
+$sig = Get-AuthenticodeSignature $EnginePy
+if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "Python Software Foundation") {
+    throw "python.exe の署名を確認できません（$($sig.Status) $($sig.SignerCertificate.Subject)）"
+}
+Write-Host "署名: $($sig.SignerCertificate.Subject)"
+
+# 検索パスを固定する（利用者の Python 環境・環境変数の影響を受けない）。site を有効にして site-packages を使う
+$pth = Get-ChildItem $EngineDir -Filter "python*._pth" | Select-Object -First 1
+$zipName = (Get-ChildItem $EngineDir -Filter "python3*.zip" | Select-Object -First 1).Name
+[System.IO.File]::WriteAllText($pth.FullName, "$zipName`r`n.`r`nLib\site-packages`r`nimport site`r`n")
+
+$SitePackages = Join-Path $EngineDir "Lib\site-packages"
+Install-Engine @("--target", $SitePackages, "--no-warn-script-location")
+# コマンド用のスクリプト（*.exe のランチャー）は使わない。独自の exe を同梱しないために削除する
+$scripts = Join-Path $SitePackages "bin"
+if (Test-Path $scripts) { Remove-Item $scripts -Recurse -Force }
+$stray = Get-ChildItem $SitePackages -Recurse -Filter *.exe
+if ($stray) { $stray | ForEach-Object { Write-Host "削除: $($_.FullName)" }; $stray | Remove-Item -Force }
+
+# Visual C++ ランタイム（ONNX Runtime・CTranslate2・llama.cpp が使う）。Microsoft の署名付き DLL を同じフォルダーに置き、
+# 利用者の PC に再頒布パッケージがなくても動くようにする
+foreach ($dll in @("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
+        "msvcp140_codecvt_ids.dll", "concrt140.dll", "vcomp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+    $src = Join-Path $env:SystemRoot "System32\$dll"
+    $dst = Join-Path $EngineDir $dll
+    if ((Test-Path $src) -and -not (Test-Path $dst)) { Copy-Item $src $dst }
+}
+# 同梱版の目印（画面アプリと処理エンジンが、engine\python.exe と同梱モデルを見つけるのに使う）
+[System.IO.File]::WriteAllText((Join-Path $EngineDir "sound-dairy-engine.txt"),
+    "Local Transcript $Version 処理エンジン（Python $EmbedPython）`r`n", [System.Text.UTF8Encoding]::new($true))
+$EngineArgs = @("-X", "utf8", "-m", "sound_dairy")
 
 Step "処理エンジンの自己診断"
 $env:SOUND_DAIRY_HOME = Join-Path $Build "selftest-home"
 $env:HF_HUB_OFFLINE = "1"
-Run $EngineExe @("selftest", "--require-llama")
-Remove-Item Env:\SOUND_DAIRY_HOME, Env:\HF_HUB_OFFLINE
+Run $EnginePy ($EngineArgs + @("selftest", "--require-llama"))
+Remove-Item Env:\HF_HUB_OFFLINE
+
+Step "画面アプリとの通信確認（同梱の Python・デモモード）"
+$env:SOUND_DAIRY_PYTHON = $EnginePy
+Run "dotnet" @("test", "app\tests\LocalTranscript.Core.Tests\LocalTranscript.Core.Tests.csproj", "-c", "Release",
+    "--filter", "FullyQualifiedName~EngineIntegrationTests")
+Remove-Item Env:\SOUND_DAIRY_PYTHON, Env:\SOUND_DAIRY_HOME
 
 # --- 4. 画面アプリ ------------------------------------------------------------------
 Step "画面アプリ（dotnet publish）"
@@ -112,7 +166,7 @@ $notices = Get-Content THIRD_PARTY_NOTICES.md -Raw -Encoding UTF8
 
 # 同梱版での結合確認（処理エンジンが同梱モデルを見つけられるか）
 $env:SOUND_DAIRY_HOME = Join-Path $Build "selftest-home"
-$out = & (Join-Path $App "engine\sound-dairy-engine.exe") selftest
+$out = & (Join-Path $App "engine\python.exe") @EngineArgs selftest
 $out | Write-Host
 if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "同梱した翻訳モデルが見つかりません" }
 Remove-Item Env:\SOUND_DAIRY_HOME
@@ -130,7 +184,7 @@ if (-not $SkipPortable) {
     # 展開後と同じ配置で、処理エンジンが起動し同梱モデルを見つけられることを確かめる
     $PortableData = Join-Path $Portable "data"
     $env:SOUND_DAIRY_HOME = $PortableData
-    $out = & (Join-Path $Portable "engine\sound-dairy-engine.exe") selftest
+    $out = & (Join-Path $Portable "engine\python.exe") @EngineArgs selftest
     $out | Write-Host
     Remove-Item Env:\SOUND_DAIRY_HOME
     if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "ポータブル版で同梱の翻訳モデルが見つかりません" }

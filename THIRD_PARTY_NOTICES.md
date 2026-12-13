@@ -29,7 +29,8 @@ OPUS-MT: Jörg Tiedemann and Santhosh Thottingal, "OPUS-MT — Building open tra
 |---|---|
 | .NET ランタイム・WPF | MIT |
 | NAudio | MIT |
-| Python ランタイム | PSF License |
+| Python ランタイム（python.org の埋め込み用配布物） | PSF License |
+| Visual C++ ランタイム（msvcp140.dll など） | Microsoft Visual C++ 再頒布可能パッケージの使用許諾 |
 | faster-whisper | MIT |
 | CTranslate2 | MIT |
 | ONNX Runtime | MIT |
