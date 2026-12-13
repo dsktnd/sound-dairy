@@ -97,10 +97,28 @@ pip install -e ".[dev]" && pytest
 第 9 章の受入試験のうち、モデルや実機に依存しない部分（T02 無音、T03 2 系統、T06・T07 区切り、
 T01 破損ファイル、T05 翻訳障害、T09 要約失敗・異常終了からの復旧）をここで確認しています。
 
+## 配布物の作成（Windows）
+
+```powershell
+pwsh -File packaging\build.ps1        # → build\installer\LocalTranscript-Setup-<版>.exe
+```
+
+1. 処理エンジンを PyInstaller で `engine\sound-dairy-engine.exe`（フォルダー形式）にまとめ、`selftest` で同梱ライブラリを確認
+2. 翻訳モデル（OPUS-MT）を CTranslate2 形式に変換して同梱（変換に torch が必要なため、ビルド時に済ませる）
+3. 画面アプリを .NET ランタイム込みで発行
+4. Inno Setup 6 でインストーラーを作成（管理者権限なしで自分用にインストール可。記録・モデルはアンインストールしても残す）
+
+文字起こし（約 480 MB）と要約（約 2.5 GB）のモデルは同梱しません。初回起動時の「モデル」タブで、
+容量と配布元を確認してから一括取得するか、別の PC で取得したフォルダーから導入します。
+一括取得だけが別プロセスでネットワークに接続し、通常の処理プロセスは接続しません。
+同梱物と利用条件は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にまとめています（配布前に最新の条件を確認してください）。
+
+GitHub Actions（`.github/workflows/windows-package.yml`）は、試験をすべて通してからインストーラーを作り、成果物として保存します。
+
 ## 未実装・確認が必要な点
 
 - **画面アプリ（`app/`）**: 骨組みです。Windows 実機での動作は未確認です（Linux でビルドと ViewModel の試験のみ実施）。
-- **配布用パッケージ**: 処理エンジンの exe 化（同梱）とインストーラーは未着手です。
+- **配布物**: `packaging/build.ps1`（または GitHub Actions の `windows-package`）で、処理エンジンの exe 化・画面アプリ・インストーラーを作ります。詳細は下の「配布物の作成」を参照してください。
 - **発話検出の担当**: 仕様では C# 側の ONNX Runtime で実行する案ですが、ここではエンジン側で実行しています（試験しやすく、C# 側は PCM を送るだけで済むため）。
 - **英→日翻訳モデル**: 仕様にある `opus-mt-en-jap` は聖書コーパスで学習されたモデルで、会議の訳には向かない可能性があります。第 1 段階の評価で `Helsinki-NLP/opus-tatoeba-en-ja` などと比較することを勧めます（設定 `mt_en_ja` で差し替えられます）。
 - **実モデルでの動作・性能**: 開発環境ではモデルを取得できなかったため、実際の whisper・OPUS-MT・Qwen3 は未検証です。性能目標（第 10 章）の測定も未実施です。
