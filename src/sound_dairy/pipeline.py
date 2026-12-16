@@ -15,6 +15,7 @@ from .asr import Transcriber
 from .output import RecordWriter
 from .settings import SOURCE_LABELS, other_language, parse_direction
 from .store import Record, Store
+from .textfix import TextRules
 from .translate import Translator
 from .vad import Chunk
 
@@ -59,6 +60,7 @@ class RecordPipeline:
         emit: Callable[[dict], None],
         on_summary_queued: Callable[[], None] = lambda: None,
         interim_translate_sec: float = 4.0,
+        text_rules: Optional[TextRules] = None,
     ):
         self.store = store
         self.writer = writer
@@ -69,6 +71,7 @@ class RecordPipeline:
         self.emit = emit
         self.on_summary_queued = on_summary_queued
         self.interim_translate_sec = interim_translate_sec
+        self.rules = text_rules or TextRules()
         self.interval = record.interval_sec
         self.next_section = 1  # まだ閉じていない最初の区間
         self.finalized: set = set()
@@ -113,10 +116,12 @@ class RecordPipeline:
         res = self.asr.transcribe(
             chunk.audio,
             language=lang,
-            prompt=self._texts.get(chunk.prev_key) if chunk.prev_key else None,
+            prompt=self.rules.asr_prompt(self._texts.get(chunk.prev_key) if chunk.prev_key else None),
             skip_before=chunk.overlap,
             fast=not final,
         )
+        # 聞き間違いの定番だけの発話は空にし（捨てる）、残すものは置換リストで表記を直す
+        res.text = "" if self.rules.drop(res.text) else self.rules.apply(res.text.strip())
         return res, direction, translate
 
     def note_chunk(self, chunk: Chunk) -> None:
@@ -170,6 +175,8 @@ class RecordPipeline:
         text = res.text.strip()
         if not text:
             self.emit({**self._base(chunk), "type": "discard"})
+            if chunk.prev_key:
+                self._texts.pop(chunk.prev_key, None)
             return None
         if chunk.reason == "max":
             self._texts[chunk.key] = text

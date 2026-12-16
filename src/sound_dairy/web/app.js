@@ -1,0 +1,566 @@
+"use strict";
+// Local Transcript のブラウザ画面。処理はこの PC の Python（sound-dairy web）が行い、ここは表示と操作だけ。
+
+// --- 接続 -------------------------------------------------------------------------
+const hashToken = new URLSearchParams(location.hash.slice(1)).get("token");
+if (hashToken) {
+  sessionStorage.setItem("lt-token", hashToken);
+  history.replaceState(null, "", location.pathname); // 合言葉をアドレス欄に残さない
+}
+const TOKEN = sessionStorage.getItem("lt-token") || "";
+
+async function api(cmd, args = {}) {
+  const r = await fetch("/api/cmd", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Token": TOKEN },
+    body: JSON.stringify({ cmd, ...args }),
+  });
+  const j = await r.json().catch(() => ({ ok: false, error: `通信に失敗しました（${r.status}）` }));
+  if (!j.ok) throw new Error(j.error || "失敗しました");
+  return j.result;
+}
+
+function upload(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "/api/upload?name=" + encodeURIComponent(file.name));
+    x.setRequestHeader("X-Token", TOKEN);
+    x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    x.onload = () => {
+      let j;
+      try { j = JSON.parse(x.responseText); } catch { j = { ok: false, error: `受け取りに失敗しました（${x.status}）` }; }
+      j.ok ? resolve(j.result) : reject(new Error(j.error));
+    };
+    x.onerror = () => reject(new Error("ファイルを送れませんでした"));
+    x.send(file);
+  });
+}
+
+// --- 小道具 -----------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat()) if (c != null && c !== false) e.append(c instanceof Node ? c : String(c));
+  return e;
+}
+function hms(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(Math.floor(sec / 3600))}:${p(Math.floor(sec / 60) % 60)}:${p(sec % 60)}`;
+}
+let toastTimer;
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), 4000);
+}
+function showMsg(id, text, info = false) {
+  const m = $(id);
+  m.textContent = text || "";
+  m.classList.toggle("info", info);
+  m.hidden = !text;
+}
+async function guarded(fn, msgId) {
+  try {
+    if (msgId) showMsg(msgId, "");
+    return await fn();
+  } catch (e) {
+    if (msgId) showMsg(msgId, e.message); else toast(e.message);
+  }
+}
+
+// --- 発話の一覧 -------------------------------------------------------------------
+class Transcript {
+  constructor(box) { this.box = box; this.rows = new Map(); }
+  clear() { this.box.replaceChildren(); this.rows.clear(); }
+  _nearBottom() { return this.box.scrollHeight - this.box.scrollTop - this.box.clientHeight < 60; }
+  _row(ev) {
+    let r = this.rows.get(ev.utterance_id);
+    if (!r) {
+      const text = el("div", { class: "text" });
+      const tr = el("div", { class: "tr" });
+      const node = el("div", { class: "utt interim" },
+        el("div", { class: "time" }, ev.time || ""),
+        el("div", { class: `src ${ev.source || ""}` }, ev.source_label || ""), text, tr);
+      r = { node, text, tr, final: false };
+      this.rows.set(ev.utterance_id, r);
+      const stick = this._nearBottom();
+      this.box.append(node);
+      if (stick) this.box.scrollTop = this.box.scrollHeight;
+    }
+    return r;
+  }
+  interim(ev) {
+    const r = this._row(ev);
+    if (r.final) return;
+    r.text.textContent = ev.text;
+  }
+  final(ev) {
+    const r = this._row(ev);
+    r.final = true;
+    r.node.classList.remove("interim");
+    r.text.replaceChildren(ev.text);
+    if (ev.language_uncertain) r.text.append(el("span", { class: "flag" }, "言語要確認"));
+    if (ev.translation) r.tr.textContent = ev.translation;
+  }
+  discard(ev) {
+    const r = this.rows.get(ev.utterance_id);
+    if (r && !r.final) { r.node.remove(); this.rows.delete(ev.utterance_id); }
+  }
+  translation(ev) {
+    const r = this.rows.get(ev.utterance_id);
+    if (!r || (ev.provisional && r.final && r.trFinal)) return;
+    r.tr.textContent = ev.text + (ev.provisional ? "（暫定）" : "");
+    if (!ev.provisional) r.trFinal = true;
+  }
+  translationFailed(ev) {
+    const r = this.rows.get(ev.utterance_id);
+    if (r) r.tr.textContent = "翻訳に失敗しました（" + (ev.status || "再試行") + "）";
+  }
+}
+
+// --- 状態 -------------------------------------------------------------------------
+const state = {
+  info: null, liveRecord: null, liveState: "stopped", liveMode: "both", muted: { mic: false, pc: false },
+  fileRecord: null, historySelected: null, settings: null,
+};
+const liveT = new Transcript($("live-transcript"));
+const fileT = new Transcript($("file-transcript"));
+
+function transcriptFor(ev) {
+  if (ev.record_id && ev.record_id === state.liveRecord) return liveT;
+  if (ev.record_id && ev.record_id === state.fileRecord) return fileT;
+  return null;
+}
+
+// --- タブ -------------------------------------------------------------------------
+const tabLoaders = {};
+document.querySelectorAll("#tabs button").forEach((b) =>
+  b.addEventListener("click", () => {
+    document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("active", x === b));
+    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + b.dataset.tab));
+    tabLoaders[b.dataset.tab]?.();
+  }));
+function showTab(name) { document.querySelector(`#tabs button[data-tab="${name}"]`).click(); }
+
+// --- ライブ -----------------------------------------------------------------------
+function fillDirections(select, value) {
+  select.replaceChildren(...state.info.directions.map((d) => el("option", { value: d.value }, d.label)));
+  if (value) select.value = value;
+}
+function applyLiveMode() {
+  const mode = $("live-mode").value;
+  document.querySelectorAll("#tab-live [data-source]").forEach((n) => {
+    n.hidden = !(mode === "both" || mode === n.dataset.source);
+  });
+}
+$("live-mode").addEventListener("change", applyLiveMode);
+
+function setLiveUi(s) {
+  state.liveState = s;
+  const running = s === "listening" || s === "paused";
+  $("live-start").disabled = running || s === "stopping";
+  $("live-pause").disabled = !running;
+  $("live-pause").textContent = s === "paused" ? "再開" : "一時停止";
+  $("live-stop").disabled = !running;
+  $("live-mode").disabled = running;
+  $("live-name").disabled = running;
+  for (const src of ["mic", "pc"]) {
+    $("mute-" + src).disabled = !running;
+    $("mute-" + src).textContent = state.muted[src] ? "ミュート解除" : "ミュート";
+  }
+  if (!running) for (const src of ["mic", "pc"]) setMeter(src, -100, false);
+}
+function setMeter(src, db, speech) {
+  const m = $("meter-" + src);
+  const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+  m.style.width = pct + "%";
+  m.classList.toggle("speech", !!speech);
+}
+
+$("live-start").addEventListener("click", () => guarded(async () => {
+  const mode = $("live-mode").value;
+  const directions = {};
+  if (mode !== "pc") directions.mic = $("dir-mic").value;
+  if (mode !== "mic") directions.pc = $("dir-pc").value;
+  $("live-start").disabled = true;
+  liveT.clear();
+  state.muted = { mic: false, pc: false };
+  try {
+    const r = await api("start_live", { mode, name: $("live-name").value.trim() || null, directions });
+    state.liveRecord = r.record_id;
+    state.liveMode = mode;
+    setLiveUi("listening");
+    $("live-hint").hidden = true;
+  } catch (e) {
+    setLiveUi("stopped");
+    throw e;
+  }
+}, "live-msg"));
+
+$("live-pause").addEventListener("click", () => guarded(async () => {
+  if (state.liveState === "paused") { await api("resume"); setLiveUi("listening"); }
+  else { await api("pause"); setLiveUi("paused"); }
+}, "live-msg"));
+
+$("live-stop").addEventListener("click", () => guarded(async () => {
+  setLiveUi("stopping");
+  $("live-state").textContent = "停止処理中（残りの音声を保存しています）";
+  const r = await api("stop_live");
+  setLiveUi("stopped");
+  $("live-state").textContent = "停止中";
+  const msg = $("live-msg");
+  msg.replaceChildren(
+    `保存しました（確定 ${r.utterances} 件・区間 ${r.sections}` +
+      (r.untranslated ? `・翻訳未完了 ${r.untranslated} 件` : "") + "）。要約は順に作成します。 ",
+    el("button", { class: "small", onclick: () => api("open_folder", { record_id: r.record_id }).catch((e) => toast(e.message)) }, "フォルダーを開く"));
+  msg.classList.add("info");
+  msg.hidden = false;
+}, "live-msg"));
+
+for (const src of ["mic", "pc"]) {
+  $("mute-" + src).addEventListener("click", () => guarded(async () => {
+    await api("mute", { source: src, on: !state.muted[src] });
+  }, "live-msg"));
+  $("dir-" + src).addEventListener("change", () => {
+    if (state.liveState === "listening" || state.liveState === "paused") {
+      api("set_direction", { source: src, direction: $("dir-" + src).value })
+        .then(() => toast("次の発話から反映します"), (e) => toast(e.message));
+    }
+  });
+}
+
+// --- ファイル ---------------------------------------------------------------------
+function setFileBusy(busy) {
+  $("file-add").disabled = false; // 処理中に追加したファイルは待機列に入る
+  $("file-cancel").disabled = !busy;
+}
+$("file-add").addEventListener("click", () => guarded(async () => {
+  const f = $("file-input").files[0];
+  if (!f) throw new Error("ファイルを選んでください");
+  $("file-add").disabled = true;
+  try {
+    $("file-status").textContent = `受け取り中: ${f.name}`;
+    const up = await upload(f, (p) => {
+      $("file-progress").style.width = Math.round(p * 100) + "%";
+      $("file-status").textContent = `受け取り中: ${f.name}（${Math.round(p * 100)}%）`;
+    });
+    await api("add_file", { path: up.path, name: $("file-name").value.trim() || f.name.replace(/\.[^.]+$/, ""),
+                            direction: $("dir-file").value });
+    $("file-input").value = "";
+    $("file-name").value = "";
+  } finally {
+    $("file-add").disabled = false;
+  }
+}, "file-msg"));
+$("file-cancel").addEventListener("click", () => guarded(() => api("cancel_file"), "file-msg"));
+
+// --- 履歴 -------------------------------------------------------------------------
+const STATUS_LABELS = { running: "記録中", paused: "一時停止", processing: "処理中", completed: "完了",
+                        interrupted: "中断", incomplete: "未完了" };
+let historyTimer;
+$("history-q").addEventListener("input", () => { clearTimeout(historyTimer); historyTimer = setTimeout(loadHistory, 300); });
+async function loadHistory() {
+  const list = await api("history", { query: $("history-q").value.trim() || null });
+  $("history-list").replaceChildren(...(list.length ? list.map((r) =>
+    el("li", { class: r.id === state.historySelected ? "active" : null, onclick: () => showRecord(r.id) },
+      el("div", {}, r.name),
+      el("div", { class: "meta" }, `${(r.created_at || "").replace("T", " ")}　${r.kind === "live" ? "ライブ" : "ファイル"}　${STATUS_LABELS[r.status] || r.status}`)))
+    : [el("li", { class: "muted" }, "記録はまだありません")]));
+}
+tabLoaders.history = () => guarded(loadHistory);
+
+function renderSummary(sec) {
+  const box = el("div", { class: "summary" });
+  const st = sec.summary_status;
+  if (st === "done" && sec.summary) {
+    for (const [key, items] of Object.entries(sec.summary)) {
+      if (!Array.isArray(items) || !items.length) continue;
+      box.append(el("h4", {}, key), el("ul", {}, items.map((it) =>
+        el("li", {}, typeof it === "string" ? it : it.text, it.times?.length ? el("span", { class: "muted" }, `（${it.times.join("、")}）`) : null))));
+    }
+    if (!box.childNodes.length) box.append("要約: 該当する内容はありません");
+  } else {
+    const label = { pending: "要約待ち", running: "要約を作成中", failed: "要約に失敗しました", none: "要約なし（発話なし）" }[st] || st;
+    box.append(label, sec.summary_error ? el("div", { class: "muted" }, sec.summary_error) : null);
+  }
+  return box;
+}
+
+async function showRecord(id) {
+  state.historySelected = id;
+  document.querySelectorAll("#history-list li").forEach((li) => li.classList.remove("active"));
+  const d = await api("record", { record_id: id });
+  const pane = $("history-detail");
+  const act = (label, fn, cls) => el("button", { class: cls || null, onclick: () => guarded(fn) }, label);
+  const header = el("div", {},
+    el("h2", {}, d.name),
+    el("p", { class: "muted" }, `${(d.created_at || "").replace("T", " ")}　${STATUS_LABELS[d.status] || d.status}` +
+      (d.message ? `　${d.message}` : "")),
+    el("div", { class: "buttons" },
+      act("フォルダーを開く", () => api("open_folder", { record_id: id })),
+      act("ファイルを出力し直す", async () => { await api("export", { record_id: id }); toast("出力し直しました"); }),
+      act("失敗した要約を再実行", async () => { const n = await api("rerun_summary", { record_id: id }); toast(n ? `${n} 件の要約を再実行します` : "再実行する要約はありません"); }),
+      act("削除", async () => {
+        const files = await api("delete_preview", { record_id: id });
+        if (!confirm(`「${d.name}」を削除します。次のファイルも削除します（元の録音ファイルは消しません）:\n\n${files.join("\n") || "（なし）"}`)) return;
+        await api("delete", { record_id: id });
+        pane.replaceChildren(el("p", { class: "muted" }, "削除しました。"));
+        state.historySelected = null;
+        loadHistory();
+      }, "danger")));
+  const bySection = new Map();
+  for (const u of d.utterances) {
+    if (!bySection.has(u.section)) bySection.set(u.section, []);
+    bySection.get(u.section).push(u);
+  }
+  const sections = d.sections.length ? d.sections : [...bySection.keys()].map((idx) => ({ idx, range: "", summary_status: "pending" }));
+  pane.replaceChildren(header, ...sections.map((s) => {
+    const box = el("div", { class: "transcript" });
+    const t = new Transcript(box);
+    box.style.maxHeight = "none";
+    box.style.minHeight = "0";
+    for (const u of bySection.get(s.idx) || []) {
+      t.final({ ...u, utterance_id: u.id, translation: u.translation ||
+        ({ pending: "翻訳待ち", failed: "翻訳に失敗しました" }[u.translation_status] || null) });
+    }
+    return el("div", { class: "section" },
+      el("h3", {}, `区間 ${String(s.idx).padStart(2, "0")}　`, el("span", { class: "muted" }, s.range || ""),
+        s.note ? el("span", { class: "muted" }, `　${s.note}`) : null),
+      renderSummary(s), (bySection.get(s.idx) || []).length ? box : null);
+  }));
+  loadHistory();
+}
+
+// --- 設定 -------------------------------------------------------------------------
+function fillDevices(select, names, current) {
+  const opts = [el("option", { value: "" }, "既定の機器")];
+  for (const n of names || []) opts.push(el("option", { value: n }, n));
+  if (current && !(names || []).includes(current)) opts.push(el("option", { value: current }, current + "（見つかりません）"));
+  select.replaceChildren(...opts);
+  select.value = current || "";
+}
+async function loadSettings() {
+  const s = await api("settings_get");
+  state.settings = s;
+  $("set-interval").value = s.interval_min;
+  fillDirections($("set-mic-dir"), s.mic_direction);
+  fillDirections($("set-pc-dir"), s.pc_direction);
+  fillDirections($("set-file-dir"), s.file_direction);
+  $("set-glossary").value = (s.glossary || []).join("\n");
+  $("set-replacements").value = (s.replacements || []).join("\n");
+  $("set-halluc").checked = !!s.hallucination_filter;
+  $("set-halluc-extra").value = (s.hallucination_extra || []).join("\n");
+  let devices = { mic: [], pc: [] };
+  try { devices = await api("devices"); } catch (e) { $("settings-msg").textContent = "入力機器の一覧を取得できません: " + e.message; }
+  fillDevices($("set-mic-dev"), devices.mic, s.mic_device);
+  fillDevices($("set-pc-dev"), devices.pc, s.pc_device);
+}
+tabLoaders.settings = () => guarded(loadSettings);
+const lines = (id) => $(id).value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+$("settings-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const msg = $("settings-msg");
+  msg.textContent = "";
+  msg.className = "muted";
+  try {
+    const s = await api("settings_set", { values: {
+      interval_min: Number($("set-interval").value),
+      mic_direction: $("set-mic-dir").value, pc_direction: $("set-pc-dir").value, file_direction: $("set-file-dir").value,
+      mic_device: $("set-mic-dev").value || null, pc_device: $("set-pc-dev").value || null,
+      glossary: lines("set-glossary"), replacements: lines("set-replacements"),
+      hallucination_filter: $("set-halluc").checked, hallucination_extra: lines("set-halluc-extra"),
+    } });
+    state.settings = s;
+    applyDefaults();
+    msg.textContent = "保存しました";
+  } catch (e) {
+    msg.textContent = e.message; // 置換リストの書き方の誤りなど
+    msg.className = "ng";
+  }
+});
+$("settings-form").addEventListener("input", () => ($("settings-msg").textContent = ""));
+$("open-home").addEventListener("click", () => api("open_folder").catch((e) => toast(e.message)));
+
+function applyDefaults() {
+  const s = state.settings;
+  if (!s) return;
+  if (state.liveState === "stopped") {
+    fillDirections($("dir-mic"), s.mic_direction);
+    fillDirections($("dir-pc"), s.pc_direction);
+  }
+  fillDirections($("dir-file"), s.file_direction);
+}
+
+// --- モデル -----------------------------------------------------------------------
+async function loadModels() {
+  const list = await api("models");
+  $("models-body").replaceChildren(...list.map((m) => el("tr", {},
+    el("td", {}, m.purpose),
+    el("td", { class: m.installed ? "ok" : "ng" }, m.installed ? (m.bundled ? "同梱済み" : "導入済み") : "未導入"),
+    el("td", {}, m.size), el("td", { class: "muted" }, m.source))));
+  const missing = list.filter((m) => !m.installed);
+  $("models-download").disabled = !missing.length;
+  return missing;
+}
+tabLoaders.models = () => guarded(loadModels);
+function modelsLog(line) {
+  const log = $("models-log");
+  log.hidden = false;
+  log.textContent += line + "\n";
+  log.scrollTop = log.scrollHeight;
+}
+$("models-refresh").addEventListener("click", () => guarded(async () => { await api("models_reload"); await loadModels(); }));
+$("models-download").addEventListener("click", () => guarded(async () => {
+  const keys = await api("models_download");
+  if (!keys.length) { toast("すべて導入済みです"); return; }
+  $("models-download").disabled = true;
+}));
+$("models-import").addEventListener("click", () => guarded(async () => {
+  const path = $("import-path").value.trim();
+  if (!path) throw new Error("取り込むフォルダーの場所を入力してください");
+  const done = await api("models_import", { path });
+  modelsLog(done.length ? `取り込みました: ${done.join("、")}` : "取り込めるモデルが見つかりませんでした");
+  await loadModels();
+}));
+
+// --- イベント ---------------------------------------------------------------------
+function onEvent(ev) {
+  switch (ev.type) {
+    case "interim": transcriptFor(ev)?.interim(ev); break;
+    case "final": transcriptFor(ev)?.final(ev); break;
+    case "discard": transcriptFor(ev)?.discard(ev); break;
+    case "translation": transcriptFor(ev)?.translation(ev); break;
+    case "translation_failed": transcriptFor(ev)?.translationFailed(ev); break;
+    case "state":
+      if (ev.record_id) state.liveRecord = ev.record_id;
+      $("live-state").textContent = ev.state + (ev.reason ? `（${ev.reason}）` : "");
+      if (ev.state === "一時停止" && state.liveState === "listening") setLiveUi("paused");
+      break;
+    case "level": setMeter(ev.source, ev.db, ev.speech); break;
+    case "clock":
+      $("live-clock").textContent = hms(ev.elapsed);
+      $("live-section").textContent = String(ev.section).padStart(2, "0");
+      $("live-remaining").textContent = `（次の区切りまで ${hms(ev.remaining)}）`;
+      break;
+    case "delay":
+      if (ev.status === "処理遅延") showMsg("live-msg", `処理が ${Math.round(ev.seconds)} 秒遅れています。要約は後で作成します。`, true);
+      else if (!$("live-msg").querySelector("button")) showMsg("live-msg", "");
+      break;
+    case "mute":
+      state.muted[ev.source] = ev.muted;
+      setLiveUi(state.liveState);
+      break;
+    case "device": toast(`${ev.source === "mic" ? "マイク" : "PC音声"}: ${ev.name}`); break;
+    case "error":
+      if (ev.kind === "input_lost") showMsg("live-msg", `${ev.source === "mic" ? "マイク" : "PC音声"}の入力が途切れました: ${ev.message}`);
+      else if (ev.kind !== "command") toast(ev.message);
+      break;
+    case "record_finished":
+      if (ev.record_id === state.fileRecord) {
+        setFileBusy(false);
+        $("file-progress").style.width = "100%";
+        const msg = $("file-msg");
+        msg.replaceChildren((ev.status === "completed" ? "完了しました" : (ev.message || "中断しました")) +
+          `（確定 ${ev.utterances} 件・区間 ${ev.sections}）。 `,
+          el("button", { class: "small", onclick: () => api("open_folder", { record_id: ev.record_id }).catch((e) => toast(e.message)) }, "フォルダーを開く"));
+        msg.classList.add("info");
+        msg.hidden = false;
+        $("file-status").textContent = "";
+      }
+      break;
+    case "file_started":
+      state.fileRecord = ev.record_id;
+      fileT.clear();
+      showMsg("file-msg", "");
+      setFileBusy(true);
+      $("file-progress").style.width = "0";
+      $("file-status").textContent = `処理中: ${ev.path.split(/[\\/]/).pop().replace(/^[0-9a-f]{8}_/, "")}（${hms(ev.duration)}）`;
+      break;
+    case "progress":
+      if (ev.record_id === state.fileRecord) {
+        $("file-progress").style.width = ev.percent + "%";
+        $("file-status").textContent = `処理中: ${hms(ev.position)} / ${hms(ev.duration)}（${Math.round(ev.percent)}%）`;
+      }
+      break;
+    case "file_queued": toast(`待機列に追加しました（${ev.status}）`); break;
+    case "file_held": $("file-status").textContent = "ライブ記録中のため保留しています"; break;
+    case "file_resumed": $("file-status").textContent = "処理を再開しました"; break;
+    case "summary_done": case "summary_failed":
+      if (ev.record_id === state.historySelected && $("tab-history").classList.contains("active")) showRecord(ev.record_id);
+      break;
+    case "status": toast(ev.message); break;
+    case "download": modelsLog(ev.line); break;
+    case "download_done":
+      modelsLog(ev.code === 0 ? "取得が完了しました。" : `取得に失敗しました（終了コード ${ev.code}）。ネットワークの接続を確認して、もう一度お試しください。`);
+      loadModels().then(updateReadiness).catch(() => {});
+      break;
+  }
+}
+
+let es;
+function connect() {
+  es = new EventSource("/api/events?token=" + encodeURIComponent(TOKEN));
+  es.onopen = () => { $("conn").textContent = "接続中"; $("conn").className = "badge ok"; };
+  es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (e) { console.error(e); } };
+  es.onerror = () => { $("conn").textContent = "切断（再接続中）"; $("conn").className = "badge ng"; };
+}
+
+async function updateReadiness() {
+  const missing = (await api("models")).filter((m) => !m.installed && m.key === "asr");
+  const n = $("notice");
+  if (missing.length && !state.info.demo) {
+    n.textContent = "文字起こしモデルが未導入です。「モデル」タブで取得してください（初回のみ・約 480 MB）。";
+    n.hidden = false;
+  } else if (state.info.demo) {
+    n.textContent = "デモモードです。音声機器とモデルの代わりに、決まった音と文を使います。";
+    n.hidden = false;
+  } else {
+    n.hidden = true;
+  }
+}
+
+$("quit").addEventListener("click", () => guarded(async () => {
+  const live = state.liveState === "listening" || state.liveState === "paused";
+  if (!confirm(live ? "ライブ記録を保存して終了します。よろしいですか？" : "Local Transcript を終了します。よろしいですか？")) return;
+  await api("quit");
+  es?.close();
+  document.body.replaceChildren(el("main", {}, el("div", { class: "panel" },
+    el("h2", {}, "終了しました"), el("p", {}, "このタブは閉じてかまいません。もう一度使うときは LocalTranscript.bat を起動してください。"))));
+}));
+
+// --- 起動 -------------------------------------------------------------------------
+(async function init() {
+  if (!TOKEN) {
+    document.body.prepend(el("div", { class: "notice" }, "起動時に表示されたアドレス（#token= を含む）から開き直してください。"));
+    return;
+  }
+  connect();
+  try {
+    state.info = await api("app_info");
+  } catch (e) {
+    showMsg("live-msg", e.message);
+    return;
+  }
+  $("version").textContent = state.info.version;
+  $("home-path").textContent = state.info.home + (state.info.portable ? "（ポータブル版）" : "");
+  state.settings = await api("settings_get");
+  applyDefaults();
+  applyLiveMode();
+  if (state.info.live_record) {
+    state.liveRecord = state.info.live_record;
+    setLiveUi(state.info.live);
+  } else {
+    setLiveUi("stopped");
+  }
+  if (state.info.recovered?.length) toast(`前回異常終了した記録 ${state.info.recovered.length} 件を復旧しました（履歴に「未完了」で表示）`);
+  await updateReadiness();
+})();

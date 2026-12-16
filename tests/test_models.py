@@ -71,3 +71,23 @@ def test_bundled_models_found_next_to_embedded_python(tmp_path, monkeypatch):
     assert bundled_models_path() is None  # 目印がなければ開発環境とみなす
     (engine / BUNDLE_MARKER).write_text("")
     assert bundled_models_path() == (tmp_path / "LocalTranscript" / "models").resolve()
+
+
+def test_portable_data_folder(tmp_path, monkeypatch):
+    """ポータブル版: 配布フォルダーに portable.txt があれば、データを配布フォルダーの data に置く。"""
+    import sys
+
+    from sound_dairy.settings import BUNDLE_MARKER, PORTABLE_MARKER, app_root
+
+    monkeypatch.delenv("SOUND_DAIRY_HOME", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "local"))
+    root = tmp_path / "LocalTranscript"
+    (root / "engine").mkdir(parents=True)
+    (root / "engine" / "python.exe").write_bytes(b"")
+    (root / "engine" / BUNDLE_MARKER).write_text("")
+    monkeypatch.setattr(sys, "executable", str(root / "engine" / "python.exe"))
+    assert app_root() == tmp_path / "local" / "LocalTranscript"  # 目印がなければ通常の場所
+    (root / PORTABLE_MARKER).write_text("")
+    assert app_root() == (root / "data").resolve()
+    assert (root / "data").is_dir() and not list((root / "data").iterdir())

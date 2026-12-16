@@ -10,7 +10,7 @@ import os
 import sys
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 SAMPLE_RATE = 16000
 
@@ -71,11 +71,42 @@ def bundled_models_path() -> Optional[Path]:
     return None
 
 
+#: 配布フォルダーにこのファイルがあればポータブル版（データを配布フォルダーの data に置く）
+PORTABLE_MARKER = "portable.txt"
+
+
+def bundle_root() -> Optional[Path]:
+    """配布版の配置先（engine の 1 つ上）。開発環境では None。"""
+    exe_dir = Path(sys.executable).resolve().parent
+    if (exe_dir / BUNDLE_MARKER).is_file():
+        return exe_dir.parent
+    return None
+
+
+def portable_home() -> Optional[Path]:
+    """ポータブル版のデータ置き場。目印がない・書き込めない場合は None（通常の場所を使う）。"""
+    root = bundle_root()
+    if root is None or not (root / PORTABLE_MARKER).is_file():
+        return None
+    home = root / "data"
+    try:
+        home.mkdir(exist_ok=True)
+        probe = home / f".write-test-{os.getpid()}"
+        probe.write_text("")
+        probe.unlink()
+    except OSError:
+        return None
+    return home
+
+
 def app_root() -> Path:
-    """アプリのデータ置き場。Windows は %LOCALAPPDATA%\\LocalTranscript。"""
+    """アプリのデータ置き場。Windows は %LOCALAPPDATA%\\LocalTranscript（ポータブル版は配布フォルダーの data）。"""
     env = os.environ.get("SOUND_DAIRY_HOME")
     if env:
         return Path(env)
+    home = portable_home()
+    if home is not None:
+        return home
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "LocalTranscript"
@@ -116,6 +147,11 @@ class Settings:
     llm_model: str = "Qwen3-4B-Q4_K_M.gguf"
     llm_threads: int = 0
     llm_ctx: int = 8192
+    # 認識結果の後処理（textfix.py）
+    hallucination_filter: bool = True  # 聞き間違いの定番（「ご視聴ありがとうございました」など）を捨てる
+    hallucination_extra: List[str] = field(default_factory=list)  # 捨てる文句の追加分
+    glossary: List[str] = field(default_factory=list)  # 音声認識のヒントにする人名・製品名・専門用語
+    replacements: List[str] = field(default_factory=list)  # 「認識された語 => 正しい表記」
     vad: VadSettings = field(default_factory=VadSettings)
 
     def validate(self) -> None:
@@ -123,6 +159,12 @@ class Settings:
             raise ValueError("区切り間隔は1～240分の整数で指定してください")
         for name in ("mic_direction", "pc_direction", "file_direction"):
             parse_direction(getattr(self, name))
+        for name in ("hallucination_extra", "glossary", "replacements"):
+            if not isinstance(getattr(self, name), list) or not all(isinstance(x, str) for x in getattr(self, name)):
+                raise ValueError(f"{name} は文字列の並びで指定してください")
+        from .textfix import parse_replacements
+
+        parse_replacements(self.replacements)  # 書き方の誤りはここで止める
 
     @property
     def interval_sec(self) -> float:
@@ -168,12 +210,22 @@ class Settings:
         path.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
         return path
 
-    def set_value(self, key: str, value: str) -> None:
-        """"vad.start_threshold=0.5" 形式の設定変更（CLI 用）。"""
+    def set_value(self, key: str, value: Any) -> None:
+        """"vad.start_threshold=0.5" 形式の設定変更（CLI・画面用）。
+        並びの設定は、並びそのもの・JSON の配列・改行区切りの文字列のどれでも受け付ける。"""
         target, name = (self.vad, key[4:]) if key.startswith("vad.") else (self, key)
         if not hasattr(target, name):
             raise KeyError(key)
         cur = getattr(target, name)
+        if isinstance(cur, list):
+            if isinstance(value, str):
+                v = value.strip()
+                value = json.loads(v) if v.startswith("[") else [x for x in v.splitlines() if x.strip()]
+            setattr(target, name, [str(x) for x in value])
+            self.validate()
+            return
+        if not isinstance(value, str):
+            value = "" if value is None else str(value)
         if isinstance(cur, bool):
             val = value.lower() in ("1", "true", "yes", "on")
         elif isinstance(cur, int):

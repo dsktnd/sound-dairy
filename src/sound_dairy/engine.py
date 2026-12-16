@@ -27,6 +27,7 @@ from .output import RecordWriter, record_folder_name
 from .pipeline import RecordPipeline, TranslateJob, last_section_index
 from .settings import Settings, app_root, other_language
 from .store import Store
+from .textfix import TextRules
 from .summarize import LlamaCppLLM, SummaryService
 
 
@@ -51,6 +52,7 @@ class Engine:
     ):
         settings.validate()
         self.settings = settings
+        self.text_rules = TextRules.from_settings(settings)
         self.emit = emit
         self.root = Path(root) if root else app_root()
         self.store = Store(self.root / "history.sqlite3")
@@ -157,6 +159,7 @@ class Engine:
             translator=self.translator, directions=directions, emit=self.emit,
             on_summary_queued=self.summaries.kick,
             interim_translate_sec=self.settings.translation_interim_sec,
+            text_rules=self.text_rules,
         )
 
     # --- ライブ ---
@@ -351,9 +354,10 @@ class Engine:
 
         s = copy.deepcopy(self.settings)
         for k, v in values.items():
-            s.set_value(k, "" if v is None else str(v))
+            s.set_value(k, v)
         s.save(self.root / "settings.json")
         self.settings = s
+        self.text_rules.update(s)  # 用語集・置換リストは実行中の記録にも次の発話から反映する
         return self.settings_dict()
 
     # --- 復旧 ---

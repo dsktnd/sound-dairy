@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local Transcript</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>Local Transcript <span id="version" class="muted"></span></h1>
+  <nav id="tabs" role="tablist">
+    <button role="tab" data-tab="live" class="active">ライブ</button>
+    <button role="tab" data-tab="file">ファイル</button>
+    <button role="tab" data-tab="history">履歴</button>
+    <button role="tab" data-tab="settings">設定</button>
+    <button role="tab" data-tab="models">モデル</button>
+  </nav>
+  <div class="top-right">
+    <span id="conn" class="badge">接続中…</span>
+    <button id="quit" class="danger subtle">終了</button>
+  </div>
+</header>
+
+<div id="notice" class="notice" hidden></div>
+
+<main>
+  <!-- ライブ -->
+  <section id="tab-live" class="tab active">
+    <div class="panel controls">
+      <label>入力
+        <select id="live-mode">
+          <option value="mic">マイクのみ</option>
+          <option value="pc">PC再生音のみ</option>
+          <option value="both" selected>マイク＋PC再生音</option>
+        </select>
+      </label>
+      <label>記録名 <input id="live-name" placeholder="例: 設計定例（空欄なら日時）"></label>
+      <label data-source="mic">マイクの翻訳 <select id="dir-mic" class="direction"></select></label>
+      <label data-source="pc">PC音声の翻訳 <select id="dir-pc" class="direction"></select></label>
+      <div class="buttons">
+        <button id="live-start" class="primary">開始</button>
+        <button id="live-pause" disabled>一時停止</button>
+        <button id="live-stop" class="danger" disabled>停止</button>
+      </div>
+    </div>
+    <div class="panel status-row">
+      <div class="meter-box" data-source="mic">
+        <span>マイク</span><div class="meter"><div id="meter-mic"></div></div>
+        <button id="mute-mic" class="small" disabled>ミュート</button>
+      </div>
+      <div class="meter-box" data-source="pc">
+        <span>PC音声</span><div class="meter"><div id="meter-pc"></div></div>
+        <button id="mute-pc" class="small" disabled>ミュート</button>
+      </div>
+      <div><span class="label">状態</span> <strong id="live-state">停止中</strong></div>
+      <div><span class="label">経過</span> <strong id="live-clock">--:--:--</strong></div>
+      <div><span class="label">区間</span> <strong id="live-section">-</strong> <span id="live-remaining" class="muted"></span></div>
+    </div>
+    <p id="live-hint" class="hint">「開始」を押すまでマイク・PC音声にはアクセスしません。マイクとPC音声を同時に使うときはヘッドセットを推奨します。</p>
+    <div id="live-msg" class="msg" hidden></div>
+    <div id="live-transcript" class="transcript" aria-live="polite"></div>
+  </section>
+
+  <!-- ファイル -->
+  <section id="tab-file" class="tab">
+    <div class="panel controls">
+      <label>録音ファイル <input id="file-input" type="file"
+        accept=".wav,.mp3,.m4a,.aac,.flac,.ogg,.opus,.wma,.mp4,.mov,.mkv,.webm,audio/*,video/*"></label>
+      <label>記録名 <input id="file-name" placeholder="空欄ならファイル名"></label>
+      <label>翻訳 <select id="dir-file" class="direction"></select></label>
+      <div class="buttons">
+        <button id="file-add" class="primary">文字起こしを開始</button>
+        <button id="file-cancel" class="danger" disabled>キャンセル</button>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="progress"><div id="file-progress"></div></div>
+      <div id="file-status" class="muted">ファイルを選んでください。元のファイルは変更しません。</div>
+    </div>
+    <div id="file-msg" class="msg" hidden></div>
+    <div id="file-transcript" class="transcript"></div>
+  </section>
+
+  <!-- 履歴 -->
+  <section id="tab-history" class="tab">
+    <div class="history">
+      <div class="panel list-pane">
+        <input id="history-q" type="search" placeholder="記録名・本文で検索">
+        <ul id="history-list" class="list"></ul>
+      </div>
+      <div class="panel detail-pane" id="history-detail">
+        <p class="muted">左の一覧から記録を選んでください。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 設定 -->
+  <section id="tab-settings" class="tab">
+    <form id="settings-form" class="panel settings" autocomplete="off">
+      <h2>記録</h2>
+      <label>区切り間隔（分） <input id="set-interval" type="number" min="1" max="240" step="1" required></label>
+      <label>マイクの翻訳（既定） <select id="set-mic-dir" class="direction"></select></label>
+      <label>PC音声の翻訳（既定） <select id="set-pc-dir" class="direction"></select></label>
+      <label>ファイルの翻訳（既定） <select id="set-file-dir" class="direction"></select></label>
+      <label>マイク <select id="set-mic-dev"></select></label>
+      <label>PC音声（出力機器） <select id="set-pc-dev"></select></label>
+
+      <h2>認識の精度</h2>
+      <label class="wide">用語集（1 行に 1 語。人名・製品名・専門用語を音声認識のヒントにします）
+        <textarea id="set-glossary" rows="5" placeholder="藤田&#10;Sound Dairy&#10;CTranslate2"></textarea></label>
+      <label class="wide">置換リスト（「認識された語 =&gt; 正しい表記」。正規表現は「re:」で始めます）
+        <textarea id="set-replacements" rows="5" placeholder="ふじた => 藤田&#10;re:サウンド ?デイリー => Sound Dairy"></textarea></label>
+      <label class="check"><input id="set-halluc" type="checkbox">
+        聞き間違いの定番（無音で出る「ご視聴ありがとうございました」など）を取り除く</label>
+      <label class="wide">取り除く文句の追加（1 行に 1 つ。発話全体がこの文句だけのときに取り除きます）
+        <textarea id="set-halluc-extra" rows="3"></textarea></label>
+      <div class="buttons">
+        <button type="submit" class="primary">保存</button>
+        <span id="settings-msg" class="muted"></span>
+      </div>
+      <p class="hint">区切り間隔と翻訳の既定は次の記録から、用語集・置換リストは次の発話から反映します。</p>
+      <p class="hint">データの保存先: <span id="home-path"></span> <button type="button" id="open-home" class="small">開く</button></p>
+    </form>
+  </section>
+
+  <!-- モデル -->
+  <section id="tab-models" class="tab">
+    <div class="panel">
+      <p>文字起こし・翻訳・要約に使うモデルです。取得したモデルはこの PC に保存され、以後はインターネットに接続せずに動きます。音声を外部に送ることはありません。</p>
+      <table class="models">
+        <thead><tr><th>用途</th><th>状態</th><th>容量</th><th>配布元</th></tr></thead>
+        <tbody id="models-body"></tbody>
+      </table>
+      <div class="buttons">
+        <button id="models-download" class="primary">未導入のモデルを取得</button>
+        <button id="models-refresh">再確認</button>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>別の PC で取得したモデルを取り込む</h2>
+      <div class="buttons">
+        <input id="import-path" placeholder="例: D:\models（models フォルダーの場所）">
+        <button id="models-import">取り込み</button>
+      </div>
+    </div>
+    <pre id="models-log" class="log" hidden></pre>
+  </section>
+</main>
+<div id="toast" class="toast" hidden></div>
+</body>
+</html>

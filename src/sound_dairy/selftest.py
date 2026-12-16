@@ -75,6 +75,22 @@ def _llama() -> str:
     return f"llama.cpp {getattr(llama_cpp, '__version__', '')}"
 
 
+def _web() -> str:
+    from importlib import resources
+
+    names = ("index.html", "app.js", "style.css")
+    missing = [n for n in names if not resources.files("sound_dairy").joinpath("web", n).is_file()]
+    if missing:
+        raise FileNotFoundError("画面のファイルがありません: " + ", ".join(missing))
+    return "画面（ブラウザ）のファイル"
+
+
+def _capture() -> str:
+    import soundcard  # noqa: F401  Windows では WASAPI（マイク・PC 再生音のループバック）
+
+    return f"音声の取得 soundcard {getattr(soundcard, '__version__', '')}"
+
+
 CHECKS: List[Tuple[str, Callable[[], str], bool]] = [
     ("vad", _vad, True),
     ("audio", _audio, True),
@@ -83,13 +99,15 @@ CHECKS: List[Tuple[str, Callable[[], str], bool]] = [
     ("spm", _spm, True),
     ("sqlite", _sqlite, True),
     ("llama", _llama, False),  # 要約。なければ要約だけが使えない
+    ("web", _web, True),
+    ("capture", _capture, False),  # ライブ記録の音声取得（ブラウザ版）。配布版では --require-capture で必須
 ]
 
 
-def run(log=print, require_llama: bool = False) -> int:
+def run(log=print, require_llama: bool = False, require_capture: bool = False) -> int:
     failed = 0
     for key, fn, required in CHECKS:
-        required = required or (key == "llama" and require_llama)
+        required = required or (key == "llama" and require_llama) or (key == "capture" and require_capture)
         try:
             log(f"[OK] {fn()}")
         except Exception as e:  # noqa: BLE001

@@ -121,12 +121,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("devices", help="入力機器の一覧（試作）")
     p = sub.add_parser("selftest", help="同梱ライブラリの自己診断（ネットワーク接続なし）")
     p.add_argument("--require-llama", action="store_true", help="要約（llama.cpp）も必須にする")
+    p.add_argument("--require-capture", action="store_true", help="音声の取得（soundcard）も必須にする")
     p = sub.add_parser("import-models", help="フォルダーからモデルを導入する（ローカル導入）")
     p.add_argument("path")
     p = sub.add_parser("config", help="設定の表示・変更（例: interval_min=30 vad.start_threshold=0.5）")
     p.add_argument("assign", nargs="*")
     p = sub.add_parser("serve", help="画面アプリ用の処理プロセスとして起動（標準入出力の JSON Lines）")
     p.add_argument("--demo", action="store_true", help="モデルなしで動くデモ（画面の開発・試験用）")
+    p = sub.add_parser("web", help="ブラウザで操作する画面を起動する（ポータブル版の起動方法）")
+    p.add_argument("--port", type=int, default=8765, help="待ち受ける番号（使用中なら空いている番号を使う）")
+    p.add_argument("--no-browser", action="store_true", help="ブラウザを自動で開かない")
+    p.add_argument("--demo", action="store_true", help="モデル・音声機器なしで動くデモ")
     return ap
 
 
@@ -368,7 +373,7 @@ def cmd_models(args) -> int:
 def cmd_selftest(args) -> int:
     from .selftest import run
 
-    return run(require_llama=args.require_llama)
+    return run(require_llama=args.require_llama, require_capture=args.require_capture)
 
 
 def cmd_import_models(args) -> int:
@@ -413,10 +418,24 @@ def cmd_serve(args) -> int:
     return serve(lambda emit: Engine(load_settings(args), emit=emit, **kw))
 
 
+def cmd_web(args) -> int:
+    from .engine import Engine
+    from .web import run
+
+    kw = {}
+    if args.demo:
+        from .demo import demo_factories
+
+        kw = demo_factories()
+    return run(lambda emit: Engine(load_settings(args), emit=emit, **kw), demo=args.demo, port=args.port,
+               open_browser=not args.no_browser, log=lambda m: print(m, flush=True))
+
+
 COMMANDS = {
     "file": cmd_file, "live": cmd_live, "history": cmd_history, "show": cmd_show, "export": cmd_export,
     "summarize": cmd_summarize, "retranslate": cmd_retranslate, "delete": cmd_delete,
     "models": cmd_models, "devices": cmd_devices, "selftest": cmd_selftest, "import-models": cmd_import_models, "config": cmd_config, "serve": cmd_serve,
+    "web": cmd_web,
 }
 
 if __name__ == "__main__":

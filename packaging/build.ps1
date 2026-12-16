@@ -63,12 +63,13 @@ Run $Py @("-m", "pip", "install", ".")
 
 # 処理エンジンと要約（llama.cpp）を入れる。llama.cpp は CPU 版のビルド済み wheel を優先し、なければソースからビルドする。
 function Install-Engine([string[]]$target) {
-    & $Py -m pip install @target "." "llama-cpp-python>=0.3" --only-binary llama-cpp-python `
+    # .[live]: ブラウザ版のライブ記録で使う音声取得（soundcard。マイクと WASAPI ループバック）
+    & $Py -m pip install @target ".[live]" "llama-cpp-python>=0.3" --only-binary llama-cpp-python `
         --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "llama-cpp-python のビルド済み wheel がないため、ソースからビルドします（数分かかります）"
         $env:CMAKE_ARGS = "-DGGML_NATIVE=OFF"
-        Run $Py (@("-m", "pip", "install") + $target + @(".", "llama-cpp-python>=0.3"))
+        Run $Py (@("-m", "pip", "install") + $target + @(".[live]", "llama-cpp-python>=0.3"))
     }
 }
 
@@ -131,7 +132,7 @@ $EngineArgs = @("-X", "utf8", "-m", "sound_dairy")
 Step "処理エンジンの自己診断"
 $env:SOUND_DAIRY_HOME = Join-Path $Build "selftest-home"
 $env:HF_HUB_OFFLINE = "1"
-Run $EnginePy ($EngineArgs + @("selftest", "--require-llama"))
+Run $EnginePy ($EngineArgs + @("selftest", "--require-llama", "--require-capture"))
 Remove-Item Env:\HF_HUB_OFFLINE
 
 Step "画面アプリとの通信確認（同梱の Python・デモモード）"
@@ -178,16 +179,49 @@ if (-not $SkipPortable) {
     $Portable = Join-Path $PortableRoot "LocalTranscript"
     if (Test-Path $PortableRoot) { Remove-Item $PortableRoot -Recurse -Force }
     New-Item -ItemType Directory $Portable | Out-Null
-    Copy-Item (Join-Path $App "*") $Portable -Recurse -Exclude "THIRD_PARTY_NOTICES.txt"
+    # ポータブル版はブラウザで画面を表示する（独自の exe を含めない。LocalTranscript.bat から起動）
+    Copy-Item (Join-Path $App "engine") $Portable -Recurse
+    if (Test-Path (Join-Path $App "models")) { Copy-Item (Join-Path $App "models") $Portable -Recurse }
+    Copy-Item THIRD_PARTY_NOTICES.md $Portable
+    Copy-Item packaging\portable\LocalTranscript.bat $Portable
     Copy-Item packaging\portable\portable.txt $Portable
     Copy-Item packaging\portable\README.txt (Join-Path $Portable "はじめにお読みください.txt")
-    # 展開後と同じ配置で、処理エンジンが起動し同梱モデルを見つけられることを確かめる
+    # 展開後と同じ配置で、処理エンジンが起動し、data\ をデータの場所に選び、同梱モデルを見つけられることを確かめる
     $PortableData = Join-Path $Portable "data"
-    $env:SOUND_DAIRY_HOME = $PortableData
-    $out = & (Join-Path $Portable "engine\python.exe") @EngineArgs selftest
+    $PortablePy = Join-Path $Portable "engine\python.exe"
+    $out = & $PortablePy @EngineArgs selftest
     $out | Write-Host
-    Remove-Item Env:\SOUND_DAIRY_HOME
     if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "ポータブル版で同梱の翻訳モデルが見つかりません" }
+    if (-not (Test-Path $PortableData)) { throw "ポータブル版のデータの場所（data）が使われていません" }
+
+    # 画面（ブラウザ版）が表示でき、終了できることを確かめる（デモモード: 音声機器・モデルなし）
+    $webLog = Join-Path $Build "portable-web.log"
+    $web = Start-Process $PortablePy -ArgumentList ($EngineArgs + @("web", "--demo", "--no-browser", "--port", "8799")) `
+        -RedirectStandardOutput $webLog -RedirectStandardError "$webLog.err" -PassThru -WindowStyle Hidden
+    try {
+        $url = $null
+        for ($i = 0; $i -lt 60 -and -not $url; $i++) {
+            Start-Sleep -Milliseconds 500
+            if (Test-Path $webLog) {
+                $m = Select-String -Path $webLog -Pattern "(http://127\.0\.0\.1:\d+)/#token=(\S+)" | Select-Object -First 1
+                if ($m) { $url = $m.Matches[0] }
+            }
+        }
+        if (-not $url) { Get-Content $webLog, "$webLog.err" -ErrorAction SilentlyContinue | Write-Host; throw "ブラウザ版が起動しません" }
+        $base = $url.Groups[1].Value
+        $page = Invoke-WebRequest -UseBasicParsing "$base/"
+        if ($page.Content -notmatch "Local Transcript") { throw "ブラウザ版の画面を表示できません" }
+        $headers = @{ "X-Token" = $url.Groups[2].Value }
+        $info = Invoke-RestMethod -Method Post -Uri "$base/api/cmd" -Headers $headers -ContentType "application/json" `
+            -Body '{"cmd":"app_info"}'
+        if (-not $info.ok -or -not $info.result.portable) { throw "ブラウザ版がポータブル版として動いていません: $($info | ConvertTo-Json -Depth 4)" }
+        Invoke-RestMethod -Method Post -Uri "$base/api/cmd" -Headers $headers -ContentType "application/json" `
+            -Body '{"cmd":"quit"}' | Out-Null
+        if (-not $web.WaitForExit(30000)) { throw "ブラウザ版が終了しません" }
+        Write-Host "ブラウザ版: 表示・終了を確認しました（$base）"
+    } finally {
+        if (-not $web.HasExited) { Stop-Process -Id $web.Id -Force }
+    }
     # 試験で作られたものは配布物に含めない（data\ は初回起動時に作る）
     if (Test-Path $PortableData) { Remove-Item $PortableData -Recurse -Force }
     $Zip = Join-Path $PortableRoot "LocalTranscript-Portable-$Version.zip"
