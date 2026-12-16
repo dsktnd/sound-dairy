@@ -1,4 +1,5 @@
 """モデルの同梱・ローカル導入（DEV-01: 一括取得かローカル導入を選べる）。"""
+import pytest
 
 from pathlib import Path
 
@@ -91,3 +92,20 @@ def test_portable_data_folder(tmp_path, monkeypatch):
     (root / PORTABLE_MARKER).write_text("")
     assert app_root() == (root / "data").resolve()
     assert (root / "data").is_dir() and not list((root / "data").iterdir())
+
+
+def test_legacy_opus_weights_become_safetensors(tmp_path):
+    """古い形式（pytorch_model.bin）だけの OPUS-MT を、変換前に safetensors に書き換える（共有の重みも保存できる）。"""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    from safetensors.torch import load_file
+
+    from sound_dairy.models import _legacy_to_safetensors
+
+    shared = torch.ones(4, 3)
+    torch.save({"model.shared.weight": shared, "lm_head.weight": shared, "final_logits_bias": torch.zeros(1, 4)},
+               tmp_path / "pytorch_model.bin", _use_new_zipfile_serialization=False)
+    _legacy_to_safetensors(tmp_path, log=lambda m: None)
+    assert not (tmp_path / "pytorch_model.bin").exists()
+    t = load_file(tmp_path / "model.safetensors")
+    assert set(t) == {"model.shared.weight", "lm_head.weight", "final_logits_bias"}

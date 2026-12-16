@@ -93,11 +93,36 @@ def download(s: Settings, spec: ModelSpec, log=print) -> Path:
             raise RuntimeError(
                 "OPUS-MT の変換には transformers と torch が必要です（pip install 'sound-dairy[convert]'）"
             ) from e
-        src = Path(snapshot_download(spec.repo))
-        TransformersConverter(str(src), copy_files=["source.spm", "target.spm"]).convert(
-            str(dest), quantization="int8", force=True
-        )
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="opus-mt-") as work:
+            src = Path(snapshot_download(spec.repo, local_dir=work))
+            _legacy_to_safetensors(src, log)
+            TransformersConverter(str(src), copy_files=["source.spm", "target.spm"]).convert(
+                str(dest), quantization="int8", force=True
+            )
     return dest
+
+
+def _legacy_to_safetensors(src: Path, log=print) -> None:
+    """OPUS-MT の重みは古い形式（pytorch_model.bin）だけで配布されている。新しい transformers は安全のため
+    この形式を読まないので、変換の前に safetensors 形式へ書き換える（取得した作業用のコピーだけを変更）。
+
+    古い形式の読み込みは pickle を使うため、配布元を固定した OPUS-MT（Helsinki-NLP）だけに使う。"""
+    if any(src.glob("*.safetensors")):
+        return
+    bin_path = src / "pytorch_model.bin"
+    if not bin_path.exists():
+        return
+    import torch
+    from safetensors.torch import save_file
+
+    log("  重みを safetensors 形式に変換中（古い配布形式のため）")
+    state = torch.load(str(bin_path), map_location="cpu", weights_only=False)  # noqa: S614  配布元を固定
+    # 共有している重み（埋め込みと出力層）は複製して別々に保存する（transformers が読み込み時に結び直す）
+    tensors = {k: v.detach().contiguous().clone() for k, v in state.items() if hasattr(v, "detach")}
+    save_file(tensors, str(src / "model.safetensors"), metadata={"format": "pt"})
+    bin_path.unlink()
 
 
 def status(s: Settings) -> List[dict]:
