@@ -128,6 +128,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("assign", nargs="*")
     p = sub.add_parser("serve", help="画面アプリ用の処理プロセスとして起動（標準入出力の JSON Lines）")
     p.add_argument("--demo", action="store_true", help="モデルなしで動くデモ（画面の開発・試験用）")
+    p = sub.add_parser("bench", help="音声認識の速さと精度（文字誤り率）を計測する")
+    p.add_argument("--fleurs", metavar="LANG", help="FLEURS のテストデータを取得して使う（例: ja_jp）")
+    p.add_argument("--folder", help="音声と同名の .txt（正解）を置いたフォルダー")
+    p.add_argument("-n", "--limit", type=int, default=30, help="使う発話の数")
+    p.add_argument("--engine", action="append", required=True,
+                   help="whisper:small / whisper:small:beam1 / sherpa:<フォルダー>（複数指定可）")
+    p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--json", help="結果の JSON の保存先")
+    p.add_argument("--markdown", help="結果の表（Markdown）の保存先")
     p = sub.add_parser("web", help="ブラウザで操作する画面を起動する（ポータブル版の起動方法）")
     p.add_argument("--port", type=int, default=8765, help="待ち受ける番号（使用中なら空いている番号を使う）")
     p.add_argument("--no-browser", action="store_true", help="ブラウザを自動で開かない")
@@ -157,7 +166,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.home:
         os.environ["SOUND_DAIRY_HOME"] = args.home
-    if args.cmd != "models" or args.download is None:
+    if args.cmd == "bench":
+        pass  # 計測用の音声の取得にネットワークを使う（通常の処理プロセスではない）
+    elif args.cmd != "models" or args.download is None:
         from .engine import offline_mode
 
         offline_mode()
@@ -418,6 +429,26 @@ def cmd_serve(args) -> int:
     return serve(lambda emit: Engine(load_settings(args), emit=emit, **kw))
 
 
+def cmd_bench(args) -> int:
+    import platform
+
+    from . import bench
+
+    if args.fleurs:
+        utts, dataset = bench.load_fleurs(args.fleurs, limit=args.limit), f"FLEURS {args.fleurs} test"
+    elif args.folder:
+        utts, dataset = bench.load_folder(Path(args.folder), args.limit), args.folder
+    else:
+        raise ValueError("--fleurs か --folder を指定してください")
+    s = load_settings(args)
+    meta = {"dataset": dataset, "machine": f"{platform.processor() or platform.machine()}、"
+            f"{os.cpu_count()} スレッド、{platform.system()} {platform.release()}"}
+    bench.run(args.engine, utts, s.models_path(), args.threads, meta,
+              Path(args.json) if args.json else None, Path(args.markdown) if args.markdown else None,
+              log=lambda m: print(m, flush=True))
+    return 0
+
+
 def cmd_web(args) -> int:
     from .engine import Engine
     from .web import run
@@ -435,7 +466,7 @@ COMMANDS = {
     "file": cmd_file, "live": cmd_live, "history": cmd_history, "show": cmd_show, "export": cmd_export,
     "summarize": cmd_summarize, "retranslate": cmd_retranslate, "delete": cmd_delete,
     "models": cmd_models, "devices": cmd_devices, "selftest": cmd_selftest, "import-models": cmd_import_models, "config": cmd_config, "serve": cmd_serve,
-    "web": cmd_web,
+    "web": cmd_web, "bench": cmd_bench,
 }
 
 if __name__ == "__main__":

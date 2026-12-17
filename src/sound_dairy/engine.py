@@ -80,7 +80,18 @@ class Engine:
         from .models import whisper_model_arg
 
         s = self.settings
-        return WhisperAsr(whisper_model_arg(s), compute_type=s.whisper_compute_type, cpu_threads=s.cpu_threads)
+
+        def whisper():
+            return WhisperAsr(whisper_model_arg(s), compute_type=s.whisper_compute_type, cpu_threads=s.cpu_threads)
+
+        if s.ja_model:
+            from .asr_ja import HybridAsr, SherpaJaAsr
+
+            path = s.resolve_model(s.ja_model)
+            if not path.exists():
+                raise FileNotFoundError(f"日本語専用モデルが見つかりません: {path}")
+            return HybridAsr(SherpaJaAsr(path, threads=s.cpu_threads), whisper)
+        return whisper()
 
     def _default_translator(self):
         from .translate import OpusMtTranslator
@@ -116,7 +127,15 @@ class Engine:
         """「開始」時の確認。必要なモデルがなければ入力を開く前に止める。"""
         from .settings import parse_direction
 
-        _ = self.asr
+        asr = self.asr
+        from .settings import parse_direction as _pd
+
+        if hasattr(asr, "whisper") and any(_pd(d)[0] != "ja" for d in directions):
+            try:
+                _ = asr.whisper  # 英語・自動判定に使う Whisper も開始前に確かめる
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError("英語・日英自動判定に使う文字起こしモデル（Whisper）を読み込めません。"
+                                   f"「モデル」で取得してください（{type(e).__name__}）") from e
         tr = self.translator
         if hasattr(tr, "model_dirs") and any(parse_direction(d)[1] for d in directions):
             missing = [str(p) for p in tr.model_dirs.values() if not (Path(p) / "model.bin").exists()]

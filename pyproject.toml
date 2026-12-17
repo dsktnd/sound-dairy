@@ -17,6 +17,8 @@ dependencies = [
 dev = ["pytest"]
 # ライブ記録の音声取得（マイク・WASAPI ループバック）。ブラウザ版（sound-dairy web）と CLI の live で使う
 live = ["soundcard>=0.4"]
+# 日本語専用の速い音声認識（試作。sherpa-onnx の Python 拡張。exe は使わない）
+ja = ["sherpa-onnx>=1.10"]
 # 区間要約（llama.cpp）
 summary = ["llama-cpp-python>=0.3"]
 # 初回の OPUS-MT → CTranslate2 変換

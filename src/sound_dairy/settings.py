@@ -141,6 +141,8 @@ class Settings:
     whisper_model: str = "small"  # モデル名、models_dir 内のフォルダー名、またはパス
     whisper_compute_type: str = "int8"
     cpu_threads: int = 0
+    # 日本語専用の速い音声認識（試作。asr_ja.py）。models_dir 内のフォルダー名かパス。空なら全部 Whisper
+    ja_model: str = ""
     translation_interim_sec: float = 4.0  # 仮訳を要求する間隔（TR-02）
     mt_ja_en: str = "opus-mt-ja-en"
     mt_en_ja: str = "opus-mt-en-jap"

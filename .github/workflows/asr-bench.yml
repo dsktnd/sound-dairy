@@ -1,0 +1,62 @@
+name: asr-bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "計測する発話の数"
+        default: "40"
+  push:
+    paths:
+      - "src/sound_dairy/asr*.py"
+      - "src/sound_dairy/bench.py"
+      - "scripts/fetch_sherpa_models.py"
+      - ".github/workflows/asr-bench.yml"
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: "1"
+      SOUND_DAIRY_HOME: ${{ github.workspace }}\bench-home
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 入れる
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[ja]" huggingface_hub
+      - name: CPU の情報
+        run: Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
+      - name: Whisper small を取る
+        run: sound-dairy models --download asr
+      - name: 日本語モデルを取る
+        shell: pwsh
+        run: |
+          $dirs = python scripts/fetch_sherpa_models.py "$env:RUNNER_TEMP\sherpa"
+          $dirs | ForEach-Object { Write-Host "  $_"; Get-ChildItem $_ | Format-Table Name, Length }
+          $args = @()
+          foreach ($d in $dirs) { $args += "--engine"; $args += "sherpa:$d" }
+          "SHERPA_ARGS=$($args -join '|')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: 計測（FLEURS 日本語）
+        shell: pwsh
+        run: |
+          $n = "${{ github.event.inputs.limit }}"; if (-not $n) { $n = "40" }
+          $extra = @(); if ($env:SHERPA_ARGS) { $extra = $env:SHERPA_ARGS -split '\|' }
+          sound-dairy bench --fleurs ja_jp -n $n --threads 4 `
+            --engine whisper:small --engine whisper:small:beam1 @extra `
+            --json bench.json --markdown bench.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content bench.md -Encoding utf8 | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          Get-Content bench.md -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: asr-bench
+          path: |
+            bench.json
+            bench.md
