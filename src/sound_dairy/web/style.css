@@ -88,3 +88,10 @@ table.models th, table.models td { text-align: left; padding: 6px 8px; border-bo
 #import-path { min-width: 320px; flex: 1; }
 .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #222a; color: #fff;
          padding: 8px 16px; border-radius: 6px; font-size: 14px; backdrop-filter: blur(4px); max-width: 90vw; }
+
+.speakers { margin: 8px 0; }
+.speaker-inputs { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: flex-end; margin-top: 6px; }
+.speaker-inputs label { display: flex; flex-direction: column; font-size: 13px; }
+.speaker-inputs input { width: 140px; }
+.src.spk-0 { color: #1f6feb; } .src.spk-1 { color: #c2410c; } .src.spk-2 { color: #15803d; }
+.src.spk-3 { color: #7e22ce; } .src.spk-4 { color: #b91c1c; } .src.spk-5 { color: #0e7490; }

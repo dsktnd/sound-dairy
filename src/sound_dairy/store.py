@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS utterances (
     lang_uncertain INTEGER NOT NULL DEFAULT 0,
     direction TEXT NOT NULL,
     text TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    speaker INTEGER                  -- 話者分離の話者番号（1 から）。なければ NULL
 );
 CREATE INDEX IF NOT EXISTS idx_utt_record ON utterances(record_id, section, t_start);
 CREATE TABLE IF NOT EXISTS translations (
@@ -133,6 +134,13 @@ class Store:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """以前の版で作った履歴に、新しい列を足す。"""
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(utterances)")}
+        if "speaker" not in cols:
+            self._db.execute("ALTER TABLE utterances ADD COLUMN speaker INTEGER")
 
     def close(self) -> None:
         with self._lock:
@@ -202,15 +210,15 @@ class Store:
 
     # --- 発話 ---
     def save_utterance(self, *, id, record_id, section, source, t_start, t_end, wall_start,
-                       language, lang_uncertain, direction, text) -> None:
+                       language, lang_uncertain, direction, text, speaker=None) -> None:
         with self.tx() as db:
             db.execute(
                 "INSERT INTO utterances(id,record_id,section,source,t_start,t_end,wall_start,language,"
-                "lang_uncertain,direction,text,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                "lang_uncertain,direction,text,created_at,speaker) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET text=excluded.text, language=excluded.language, "
-                "lang_uncertain=excluded.lang_uncertain, t_end=excluded.t_end",
+                "lang_uncertain=excluded.lang_uncertain, t_end=excluded.t_end, speaker=excluded.speaker",
                 (id, record_id, section, source, t_start, t_end, wall_start, language,
-                 int(lang_uncertain), direction, text, now_iso()),
+                 int(lang_uncertain), direction, text, now_iso(), speaker),
             )
 
     def update_utterance(self, utterance_id: str, **kw) -> None:

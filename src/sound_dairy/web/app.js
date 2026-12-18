@@ -89,7 +89,8 @@ class Transcript {
       const tr = el("div", { class: "tr" });
       const node = el("div", { class: "utt interim" },
         el("div", { class: "time" }, ev.time || ""),
-        el("div", { class: `src ${ev.source || ""}` }, ev.source_label || ""), text, tr);
+        el("div", { class: `src ${ev.source || ""}${ev.speaker ? " spk spk-" + ((ev.speaker - 1) % 6) : ""}` },
+           ev.source_label || ""), text, tr);
       r = { node, text, tr, final: false };
       this.rows.set(ev.utterance_id, r);
       const stick = this._nearBottom();
@@ -253,8 +254,10 @@ $("file-add").addEventListener("click", () => guarded(async () => {
       $("file-progress").style.width = Math.round(p * 100) + "%";
       $("file-status").textContent = `受け取り中: ${f.name}（${Math.round(p * 100)}%）`;
     });
+    const sp = $("file-speakers").value;
     await api("add_file", { path: up.path, name: $("file-name").value.trim() || f.name.replace(/\.[^.]+$/, ""),
-                            direction: $("dir-file").value });
+                            direction: $("dir-file").value, diarize: sp !== "off",
+                            speakers: sp === "auto" || sp === "off" ? 0 : Number(sp) });
     $("file-input").value = "";
     $("file-name").value = "";
   } finally {
@@ -295,6 +298,23 @@ function renderSummary(sec) {
   return box;
 }
 
+// 話者分離の「話者1」などに名前を付ける
+function speakerEditor(d) {
+  if (!d.speakers || !d.speakers.length) return el("div", {});
+  const inputs = d.speakers.map((n) => el("input", { value: (d.speaker_names || {})[String(n)] || "",
+                                                    placeholder: `話者${n}`, maxlength: "40", "data-speaker": String(n) }));
+  const save = el("button", { class: "small", onclick: () => guarded(async () => {
+    const names = {};
+    for (const i of inputs) names[i.dataset.speaker] = i.value.trim();
+    await api("rename_speakers", { record_id: d.id, names });
+    toast("話者の名前を保存し、ファイルを出力し直しました");
+    showRecord(d.id);
+  }) }, "名前を保存");
+  return el("div", { class: "speakers panel" },
+    el("div", { class: "muted" }, `話者（${d.speakers.length} 人を検出）: 名前を付けると本文とファイルに反映します`),
+    el("div", { class: "speaker-inputs" }, ...d.speakers.map((n, i) => el("label", {}, `話者${n}`, inputs[i])), save));
+}
+
 async function showRecord(id) {
   state.historySelected = id;
   document.querySelectorAll("#history-list li").forEach((li) => li.classList.remove("active"));
@@ -316,7 +336,8 @@ async function showRecord(id) {
         pane.replaceChildren(el("p", { class: "muted" }, "削除しました。"));
         state.historySelected = null;
         loadHistory();
-      }, "danger")));
+      }, "danger")),
+    speakerEditor(d));
   const bySection = new Map();
   for (const u of d.utterances) {
     if (!bySection.has(u.section)) bySection.set(u.section, []);
@@ -488,10 +509,15 @@ function onEvent(ev) {
       $("file-progress").style.width = "0";
       $("file-status").textContent = `処理中: ${ev.path.split(/[\\/]/).pop().replace(/^[0-9a-f]{8}_/, "")}（${hms(ev.duration)}）`;
       break;
+    case "speakers":
+      if (ev.record_id === state.fileRecord) toast(`${ev.count} 人の話者を検出しました。文字起こしを始めます`);
+      break;
     case "progress":
       if (ev.record_id === state.fileRecord) {
         $("file-progress").style.width = ev.percent + "%";
-        $("file-status").textContent = `処理中: ${hms(ev.position)} / ${hms(ev.duration)}（${Math.round(ev.percent)}%）`;
+        $("file-status").textContent = ev.phase === "diarize"
+          ? `話者を判別中（${Math.round(ev.percent)}%）。このあと文字起こしを行います`
+          : `処理中: ${hms(ev.position)} / ${hms(ev.duration)}（${Math.round(ev.percent)}%）`;
       }
       break;
     case "file_queued": toast(`待機列に追加しました（${ev.status}）`); break;

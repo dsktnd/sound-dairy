@@ -13,6 +13,11 @@ from typing import List
 from .settings import JA_MODEL_FOLDER, Settings
 
 SHERPA_RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
+_SHERPA = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
+# 話者分離: 区切り（pyannote segmentation 3.0、MIT）と声の特徴（3D-Speaker CAM++、Apache-2.0）
+DIAR_SEGMENTATION_URL = f"{_SHERPA}/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
+DIAR_EMBEDDING_URL = (f"{_SHERPA}/speaker-recongition-models/"
+                      "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx")
 
 
 @dataclass
@@ -34,6 +39,8 @@ def model_specs(s: Settings) -> List[ModelSpec]:
                   f"Systran/faster-whisper-{whisper}", "約 480 MB（small）", "whisper"),
         ModelSpec("asr-ja", "文字起こし 日本語（高速）", s.ja_model or JA_MODEL_FOLDER, "k2-fsa/sherpa-onnx（Haas-ja v1.0）",
                   "約 660 MB", "sherpa", url=f"{SHERPA_RELEASE}/{JA_MODEL_FOLDER}.tar.bz2"),
+        ModelSpec("diar", "話者分離（ファイル）", s.diarize_model, "pyannote segmentation 3.0 ＋ 3D-Speaker CAM++",
+                  "約 35 MB", "diar", url=DIAR_EMBEDDING_URL),
         ModelSpec("ja-en", "翻訳 日→英", s.mt_ja_en, "Helsinki-NLP/opus-mt-ja-en", "約 80 MB（変換後）", "opus"),
         ModelSpec("en-ja", "翻訳 英→日", s.mt_en_ja, "Helsinki-NLP/opus-mt-en-jap", "約 80 MB（変換後）", "opus"),
         ModelSpec("summary", "要約", s.llm_model, "Qwen/Qwen3-4B-GGUF", "約 2.5 GB", "gguf",
@@ -60,6 +67,10 @@ def is_installed(s: Settings, spec: ModelSpec) -> bool:
         return (p / "model.bin").exists() and (p / "source.spm").exists()
     if spec.kind == "sherpa":
         return sherpa_installed(p)
+    if spec.kind == "diar":
+        from .diarize import is_installed as diar_installed
+
+        return diar_installed(p)
     return (p / "model.bin").exists()
 
 
@@ -115,15 +126,67 @@ def _download_sherpa(spec: ModelSpec, dest: Path, log=print) -> None:
         shutil.move(str(src), str(dest))
 
 
+def _fetch(url: str, dest: Path, log=print) -> None:
+    import urllib.request
+
+    with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+        total, got, last = int(r.headers.get("Content-Length") or 0), 0, -1
+        while chunk := r.read(1 << 20):
+            f.write(chunk)
+            got += len(chunk)
+            pct = got * 100 // total if total else -1
+            if pct >= 0 and pct // 25 != last:
+                last = pct // 25
+                log(f"  {pct}%（{got / 1e6:.0f} / {total / 1e6:.0f} MB）")
+
+
+def _download_diar(dest: Path, log=print) -> None:
+    """話者分離の 2 つのモデルを取り、1 つのフォルダーにまとめる（途中で止まっても壊れたまま残さない）。"""
+    import tarfile
+    import tempfile
+
+    from .diarize import EMBEDDING_FILE, SEGMENTATION_FILE, is_installed as diar_installed
+
+    with tempfile.TemporaryDirectory(prefix="diar-", dir=str(dest.parent)) as work:
+        w = Path(work)
+        out = w / "model"
+        out.mkdir()
+        log("  区切りのモデル（pyannote segmentation 3.0）")
+        _fetch(DIAR_SEGMENTATION_URL, w / "seg.tar.bz2", log)
+        with tarfile.open(w / "seg.tar.bz2") as tar:
+            tar.extractall(w / "seg", filter="data")
+        seg = next((w / "seg").rglob("model.onnx"), None)
+        if seg is None:
+            raise RuntimeError("区切りのモデルの形式が想定と違います")
+        shutil.copy2(seg, out / SEGMENTATION_FILE)
+        lic = seg.parent / "LICENSE"
+        if lic.exists():
+            shutil.copy2(lic, out / "LICENSE-segmentation.txt")
+        log("  声の特徴のモデル（3D-Speaker CAM++）")
+        _fetch(DIAR_EMBEDDING_URL, out / EMBEDDING_FILE, log)
+        (out / "README.txt").write_text(
+            "話者分離のモデル\n"
+            f"- {SEGMENTATION_FILE}: pyannote segmentation 3.0（MIT）。sherpa-onnx の配布物\n"
+            f"- {EMBEDDING_FILE}: 3D-Speaker CAM++ 16k common advanced（Apache-2.0）。sherpa-onnx の配布物\n",
+            encoding="utf-8")
+        if not diar_installed(out):
+            raise RuntimeError("話者分離のモデルを用意できませんでした")
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.move(str(out), str(dest))
+
+
 def download(s: Settings, spec: ModelSpec, log=print) -> Path:
     """配布元から取得する。OPUS-MT は CTranslate2 形式へ変換する（transformers が必要）。"""
     dest = s.models_path() / spec.folder  # 取得先は常に利用者のモデルフォルダー
     dest.parent.mkdir(parents=True, exist_ok=True)
     log(f"取得中: {spec.purpose} {spec.repo} → {dest}")
-    if spec.kind == "sherpa":
-        if is_installed(s, spec):
-            log(f"  {spec.purpose} は導入済みです")
-            return model_path(s, spec)
+    if spec.kind in ("sherpa", "diar") and is_installed(s, spec):
+        log(f"  {spec.purpose} は導入済みです")
+        return model_path(s, spec)
+    if spec.kind == "diar":
+        _download_diar(dest, log)
+    elif spec.kind == "sherpa":
         _download_sherpa(spec, dest, log)
     elif spec.kind == "whisper":
         from huggingface_hub import snapshot_download

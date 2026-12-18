@@ -50,7 +50,7 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' 
 PASS_THROUGH = {
     "set_direction", "mute", "check_file", "cancel_file", "history", "retranslate", "rerun_summary",
     "export", "delete_preview", "delete", "record", "settings_get", "settings_set", "models",
-    "models_import", "models_reload", "status",
+    "models_import", "models_reload", "status", "rename_speakers",
 }
 
 

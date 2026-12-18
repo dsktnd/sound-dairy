@@ -157,6 +157,12 @@ class Segmenter:
         if hasattr(self.vad, "reset"):
             self.vad.reset()
 
+    def cut(self, reason: str = "cut", min_sec: float = 0.3) -> None:
+        """話し中なら、ここで発話を確定する（話者の交代など）。続けて話していれば、すぐに次の発話として
+        検出し直す。min_sec 未満の短い発話は区切らない。"""
+        if self.in_speech and self._last_speech_end - self._start >= min_sec:
+            self._finalize(reason)
+
     def discard_pending(self) -> None:
         """一時停止時用。未処理の端数サンプルも捨て、次の入力で時刻を合わせ直す。"""
         self._pending = np.zeros(0, dtype=np.float32)

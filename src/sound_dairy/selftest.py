@@ -68,7 +68,16 @@ def _sherpa() -> str:
 
     t = np.arange(16000) / 16000
     SherpaJaAsr(path).transcribe((0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), "ja")
-    return f"sherpa-onnx {sherpa_onnx.__version__}（日本語専用モデルで認識できました）"
+    msg = f"sherpa-onnx {sherpa_onnx.__version__}（日本語専用モデルで認識できました"
+    from .diarize import SpeakerDiarizer, is_installed as diar_installed
+
+    diar = Settings.load()
+    folder = diar.resolve_model(diar.diarize_model)
+    if diar_installed(folder):
+        noise = np.random.default_rng(0).normal(0, 0.05, 16000 * 3).astype(np.float32)
+        SpeakerDiarizer(folder).process(noise)
+        msg += "・話者分離を実行できました"
+    return msg + "）"
 
 
 def _spm() -> str:

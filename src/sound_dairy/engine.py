@@ -25,7 +25,7 @@ from .audio_io import AudioInfo, probe
 from .diag import diag
 from .filejob import FileJob
 from .live import MODES, LiveSession
-from .output import RecordWriter, record_folder_name
+from .output import RecordWriter, record_folder_name, speaker_label
 from .pipeline import RecordPipeline, TranslateJob, last_section_index
 from .settings import Settings, app_root, other_language
 from .store import Store
@@ -50,6 +50,7 @@ class Engine:
         translator_factory: Optional[Callable[[], object]] = None,
         llm_factory: Optional[Callable[[], object]] = None,
         vad_factory: Optional[Callable[[], object]] = None,
+        diarizer_factory: Optional[Callable[[], object]] = None,
         start_summaries: bool = True,
     ):
         settings.validate()
@@ -60,6 +61,7 @@ class Engine:
         self.store = Store(self.root / "history.sqlite3")
         self.writer = RecordWriter(self.store)
         self._asr_factory = asr_factory or self._default_asr
+        self._diarizer_factory = diarizer_factory  # 試験用（省略時はモデルから作る）
         self._asr_stale = False
         self._translator_factory = translator_factory or self._default_translator
         self._vad_factory = vad_factory or self._default_vad
@@ -238,9 +240,14 @@ class Engine:
         return probe(Path(path))
 
     def add_file(self, path: str, name: Optional[str] = None, direction: Optional[str] = None,
-                 wait: bool = False) -> Optional[dict]:
+                 wait: bool = False, diarize: Optional[bool] = None, speakers: int = 0) -> Optional[dict]:
+        """speakers: 話者の人数（0 は自動）。diarize 省略時は設定（diarize_files）に従う。"""
         info = probe(Path(path))  # 対応外・破損はここで理由を返す（元ファイルは変更しない）
-        req = {"info": info, "name": name, "direction": direction or self.settings.file_direction}
+        if not 0 <= int(speakers) <= 20:
+            raise ValueError("話者の人数は 0（自動）～20 で指定してください")
+        req = {"info": info, "name": name, "direction": direction or self.settings.file_direction,
+               "diarize": self.settings.diarize_files if diarize is None else bool(diarize),
+               "speakers": int(speakers)}
         self.check_models([req["direction"]])
         with self._lock:
             busy_live = self.live is not None and self.live.state not in ("stopped",)
@@ -256,7 +263,9 @@ class Engine:
         info: AudioInfo = req["info"]
         rec = self._new_record(req["name"] or info.path.stem, "file", {"direction": req["direction"]},
                                source_path=str(info.path.resolve()))
-        job = FileJob(self._pipeline(rec, {"file": req["direction"]}), info, self._vad_factory(), self.settings.vad)
+        job = FileJob(self._pipeline(rec, {"file": req["direction"]}), info, self._vad_factory(), self.settings.vad,
+                      diarizer_factory=self._diarizer_factory_for(req), num_speakers=req.get("speakers", 0),
+                      diarize_threshold=self.settings.diarize_threshold)
         self.file_job = job
 
         def run():
@@ -271,6 +280,20 @@ class Engine:
         self._file_thread = threading.Thread(target=run, name="file", daemon=True)
         self._file_thread.start()
         return None
+
+    def _diarizer_factory_for(self, req: dict):
+        """話者分離を行うならその作り方。モデルがなければ知らせて、話者なしで進める。"""
+        if not req.get("diarize"):
+            return None
+        if self._diarizer_factory is not None:
+            return self._diarizer_factory
+        from .diarize import SpeakerDiarizer, is_installed
+
+        folder = self.settings.resolve_model(self.settings.diarize_model)
+        if not is_installed(folder):
+            self.emit({"type": "status", "message": "話者分離のモデルが未導入のため、話者は分けません（「モデル」で取得できます）"})
+            return None
+        return lambda: SpeakerDiarizer(folder, threads=self.settings.cpu_threads)
 
     def _start_next_file(self) -> None:
         with self._lock:
@@ -347,10 +370,29 @@ class Engine:
         self.store.delete_record(rec.id)
         return files
 
+    def rename_speakers(self, record_id: str, names: Dict[str, str]) -> dict:
+        """話者分離の「話者1」などに名前を付け、本文のファイルを出力し直す（空欄は「話者N」に戻す）。"""
+        rec = self.store.record(record_id)
+        known = {str(u["speaker"]) for u in self.store.utterances(rec.id) if u["speaker"]}
+        clean: Dict[str, str] = {}
+        for k, v in (names or {}).items():
+            k = str(k)
+            if k not in known:
+                raise ValueError(f"この記録に話者{k} はいません")
+            v = " ".join(str(v or "").split())
+            if len(v) > 40:
+                raise ValueError("話者の名前は 40 文字までです")
+            if v:
+                clean[k] = v
+        settings = dict(rec.settings)
+        settings["speaker_names"] = clean
+        self.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
+        self.writer.rewrite_all(rec.id)
+        return self.record_detail(rec.id)
+
     # --- 画面用 ---
     def record_detail(self, record_id: str) -> dict:
         """履歴画面（UI-03）用。区間ごとの本文・対訳・要約をまとめて返す。"""
-        from .settings import SOURCE_LABELS
 
         rec = self.store.record(record_id)
         utts = self.store.utterances(rec.id)
@@ -358,6 +400,8 @@ class Engine:
             "id": rec.id, "name": rec.name, "kind": rec.kind, "status": rec.status,
             "created_at": rec.created_at, "folder": rec.folder, "message": rec.message,
             "source_path": rec.source_path, "duration": rec.duration,
+            "speakers": sorted({u["speaker"] for u in utts if u["speaker"]}),
+            "speaker_names": rec.settings.get("speaker_names", {}),
             "sections": [{
                 "idx": s["idx"], "t_start": s["t_start"], "t_end": s["t_end"],
                 "range": self.writer.section_range(rec, s["t_start"], s["t_end"]),
@@ -367,7 +411,7 @@ class Engine:
             } for s in self.store.sections(rec.id)],
             "utterances": [{
                 "id": u["id"], "section": u["section"], "source": u["source"],
-                "source_label": SOURCE_LABELS.get(u["source"], u["source"]),
+                "source_label": speaker_label(rec, u), "speaker": u["speaker"],
                 "time": self.writer.time_label(rec, u), "t_start": u["t_start"],
                 "text": u["text"], "language": u["language"],
                 "language_uncertain": bool(u["lang_uncertain"]),
@@ -506,8 +550,11 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         i = engine.check_file(m["path"])
         return {"duration": i.duration, "codec": i.codec, "container": i.container}
     if cmd == "add_file":
-        engine.add_file(m["path"], m.get("name"), m.get("direction"))
+        engine.add_file(m["path"], m.get("name"), m.get("direction"),
+                        diarize=m.get("diarize"), speakers=int(m.get("speakers") or 0))
         return None
+    if cmd == "rename_speakers":
+        return engine.rename_speakers(m["record_id"], m.get("names") or {})
     if cmd == "cancel_file":
         engine.cancel_file()
         return None

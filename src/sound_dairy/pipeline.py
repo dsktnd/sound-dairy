@@ -70,6 +70,8 @@ class RecordPipeline:
         self.directions = dict(directions)
         self.emit = emit
         self.on_summary_queued = on_summary_queued
+        # 話者分離の結果（ファイル）。(開始, 終了) → 話者番号。ライブではまだ使わない
+        self.speaker_of: Optional[Callable[[float, float], Optional[int]]] = None
         self.interim_translate_sec = interim_translate_sec
         self.rules = text_rules or TextRules()
         self.interval = record.interval_sec
@@ -87,12 +89,24 @@ class RecordPipeline:
         parse_direction(direction)
         self.directions[source] = direction
 
+    def _speaker(self, chunk: Chunk) -> Optional[int]:
+        """話者分離の結果があれば、この発話の話者番号。"""
+        return self.speaker_of(chunk.t_start, chunk.t_end) if self.speaker_of else None
+
     def _base(self, chunk: Chunk) -> dict:
+        sp = self._speaker(chunk)
+        if sp:
+            from .diarize import speaker_name
+
+            label = speaker_name(sp, self.record.settings.get("speaker_names"))
+        else:
+            label = SOURCE_LABELS.get(chunk.source, chunk.source)
         return {
             "record_id": self.record.id,
             "utterance_id": chunk.key,
             "source": chunk.source,
-            "source_label": SOURCE_LABELS.get(chunk.source, chunk.source),
+            "speaker": sp,
+            "source_label": label,
             "t_start": round(chunk.t_start, 3),
             "time": self.time_label(chunk.t_start),
             "revision": chunk.revision,
@@ -189,6 +203,7 @@ class RecordPipeline:
             id=chunk.key, record_id=self.record.id, section=section, source=chunk.source,
             t_start=chunk.t_start, t_end=chunk.t_end, wall_start=self.wall_iso(chunk.t_start),
             language=res.language, lang_uncertain=res.uncertain, direction=direction, text=text,
+            speaker=self._speaker(chunk),
         )
         self.utterance_count += 1
         job = None

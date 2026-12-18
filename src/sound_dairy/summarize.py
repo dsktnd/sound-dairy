@@ -14,8 +14,7 @@ import threading
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
-from .output import SUMMARY_KEYS, RecordWriter
-from .settings import SOURCE_LABELS
+from .output import SUMMARY_KEYS, RecordWriter, speaker_label
 from .store import Store
 
 
@@ -190,7 +189,7 @@ class SummaryService:
         if not utts:
             self.store.set_summary(record_id, idx, "none")
             return True
-        lines = [(RecordWriter.time_label(rec, u), SOURCE_LABELS.get(u["source"], u["source"]), u["text"])
+        lines = [(RecordWriter.time_label(rec, u), speaker_label(rec, u), u["text"])
                  for u in utts]
         self.emit({"type": "summary_started", "record_id": record_id, "section": idx})
         try:

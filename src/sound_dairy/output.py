@@ -45,6 +45,19 @@ def record_folder_name(created: datetime, record_id: str) -> str:
     return f"{created:%Y%m%d_%H%M%S}_{record_id[:8]}"
 
 
+def speaker_label(rec: Record, u) -> str:
+    """発話の話し手の表示名。話者分離をしていれば「話者1」（名前を付けていればその名前）、なければ入力元。"""
+    try:
+        sp = u["speaker"]
+    except (KeyError, IndexError):
+        sp = None
+    if sp:
+        from .diarize import speaker_name
+
+        return speaker_name(sp, rec.settings.get("speaker_names"))
+    return SOURCE_LABELS.get(u["source"], u["source"])
+
+
 class RecordWriter:
     def __init__(self, store: Store):
         self.store = store
@@ -85,7 +98,7 @@ class RecordWriter:
         for u in utts:
             lines.append(
                 f'<a id="u-{u["id"][:12]}"></a>[{self.time_label(rec, u)}] '
-                f'{SOURCE_LABELS.get(u["source"], u["source"])}　{u["text"]}'
+                f'{speaker_label(rec, u)}　{u["text"]}'
             )
             lines.append("")
         written = [folder / f"{idx:03d}_transcript.md"]
@@ -96,7 +109,7 @@ class RecordWriter:
             for u in utts:
                 mark = "［言語要確認］" if u["lang_uncertain"] else ""
                 bl.append(
-                    f'[{self.time_label(rec, u)}] {SOURCE_LABELS.get(u["source"], u["source"])}　'
+                    f'[{self.time_label(rec, u)}] {speaker_label(rec, u)}　'
                     f'{mark}{u["text"]}  '
                 )
                 if u["tr_status"] == "ok":
@@ -149,7 +162,7 @@ class RecordWriter:
             if u["section"] != current:
                 current = u["section"]
                 lines.append(f"--- 区間 {current:02d} ---")
-            lines.append(f'[{self.time_label(rec, u)}] {SOURCE_LABELS.get(u["source"], u["source"])}　{u["text"]}')
+            lines.append(f'[{self.time_label(rec, u)}] {speaker_label(rec, u)}　{u["text"]}')
         if current is None:
             lines.append("（発話が検出されませんでした）" if not notes else "（確定した発話はありません）")
         path = Path(rec.folder) / "full.txt"

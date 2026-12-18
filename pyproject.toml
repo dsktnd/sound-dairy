@@ -1,6 +1,6 @@
 [project]
 name = "sound-dairy"
-version = "0.4.1"
+version = "0.5.0"
 description = "端末内で完結する日英の文字起こし・翻訳・要約エンジン（Windows 文字起こしアプリの処理プロセス）"
 readme = "README.md"
 requires-python = ">=3.9"

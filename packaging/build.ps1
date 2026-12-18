@@ -90,7 +90,7 @@ $JaModel = "sherpa-onnx-nemo-haas-ja-v1.0-int8"
 if (-not $SkipJaModel) {
     Step "日本語専用モデル（Haas-ja）"
     $env:SOUND_DAIRY_HOME = $ModelHome
-    Run $Py @("-m", "sound_dairy", "models", "--download", "asr-ja")
+    Run $Py @("-m", "sound_dairy", "models", "--download", "asr-ja", "diar")
     Remove-Item Env:\SOUND_DAIRY_HOME
 }
 
@@ -174,6 +174,9 @@ if (-not $SkipJaModel) {
     if (-not (Test-Path (Join-Path $src "tokens.txt"))) { throw "日本語専用モデルがありません: $src" }
     New-Item -ItemType Directory -Force (Join-Path $App "models") | Out-Null
     Copy-Item $src (Join-Path $App "models\$JaModel") -Recurse
+    $diar = Join-Path $Models "speaker-diarization"
+    if (-not (Test-Path (Join-Path $diar "embedding.onnx"))) { throw "話者分離のモデルがありません: $diar" }
+    Copy-Item $diar (Join-Path $App "models\speaker-diarization") -Recurse
 }
 Copy-Item THIRD_PARTY_NOTICES.md $App
 # インストーラーの説明画面用（Inno Setup は BOM 付き UTF-8 のテキストを読む）
@@ -187,6 +190,7 @@ $out | Write-Host
 if ($LASTEXITCODE -ne 0) { throw "同梱版の自己診断に失敗しました" }
 if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "同梱した翻訳モデルが見つかりません" }
 if (-not $SkipJaModel -and -not ($out -match "日本語専用モデルで認識できました")) { throw "同梱した日本語専用モデルで認識できません" }
+if (-not $SkipJaModel -and -not ($out -match "話者分離を実行できました")) { throw "同梱した話者分離のモデルを実行できません" }
 Remove-Item Env:\SOUND_DAIRY_HOME
 
 # --- 5. ポータブル版 ------------------------------------------------------------------
