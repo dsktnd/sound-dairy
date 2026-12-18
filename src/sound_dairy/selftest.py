@@ -54,6 +54,23 @@ def _whisper() -> str:
     return "faster-whisper"
 
 
+def _sherpa() -> str:
+    """日本語専用モデルの実行部品。モデルがあれば実際に 1 秒の音を認識させる（同梱版の結合確認）。"""
+    import sherpa_onnx
+
+    from .models import sherpa_installed
+    from .settings import Settings
+
+    path = Settings.load().ja_model_path()
+    if not sherpa_installed(path):
+        return f"sherpa-onnx {sherpa_onnx.__version__}（日本語専用モデルは未導入）"
+    from .asr_ja import SherpaJaAsr
+
+    t = np.arange(16000) / 16000
+    SherpaJaAsr(path).transcribe((0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), "ja")
+    return f"sherpa-onnx {sherpa_onnx.__version__}（日本語専用モデルで認識できました）"
+
+
 def _spm() -> str:
     import sentencepiece  # noqa: F401
 
@@ -100,14 +117,16 @@ CHECKS: List[Tuple[str, Callable[[], str], bool]] = [
     ("sqlite", _sqlite, True),
     ("llama", _llama, False),  # 要約。なければ要約だけが使えない
     ("web", _web, True),
+    ("sherpa", _sherpa, False),  # 日本語専用モデル。配布版では --require-ja で必須
     ("capture", _capture, False),  # ライブ記録の音声取得（ブラウザ版）。配布版では --require-capture で必須
 ]
 
 
-def run(log=print, require_llama: bool = False, require_capture: bool = False) -> int:
+def run(log=print, require_llama: bool = False, require_capture: bool = False, require_ja: bool = False) -> int:
     failed = 0
     for key, fn, required in CHECKS:
-        required = required or (key == "llama" and require_llama) or (key == "capture" and require_capture)
+        required = required or (key == "llama" and require_llama) or (key == "capture" and require_capture) \
+            or (key == "sherpa" and require_ja)
         try:
             log(f"[OK] {fn()}")
         except Exception as e:  # noqa: BLE001

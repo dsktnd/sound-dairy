@@ -117,11 +117,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("record")
     p.add_argument("-y", "--yes", action="store_true")
     p = sub.add_parser("models", help="モデルの導入状況を表示・初回取得する")
-    p.add_argument("--download", nargs="*", metavar="KEY", help="取得するモデル（asr ja-en en-ja summary。省略で全部）")
+    p.add_argument("--download", nargs="*", metavar="KEY", help="取得するモデル（asr asr-ja ja-en en-ja summary。省略で全部）")
     sub.add_parser("devices", help="入力機器の一覧（試作）")
     p = sub.add_parser("selftest", help="同梱ライブラリの自己診断（ネットワーク接続なし）")
     p.add_argument("--require-llama", action="store_true", help="要約（llama.cpp）も必須にする")
     p.add_argument("--require-capture", action="store_true", help="音声の取得（soundcard）も必須にする")
+    p.add_argument("--require-ja", action="store_true", help="日本語専用モデルの実行部品（sherpa-onnx）も必須にする")
     p = sub.add_parser("import-models", help="フォルダーからモデルを導入する（ローカル導入）")
     p.add_argument("path")
     p = sub.add_parser("config", help="設定の表示・変更（例: interval_min=30 vad.start_threshold=0.5）")
@@ -384,7 +385,7 @@ def cmd_models(args) -> int:
 def cmd_selftest(args) -> int:
     from .selftest import run
 
-    return run(require_llama=args.require_llama, require_capture=args.require_capture)
+    return run(require_llama=args.require_llama, require_capture=args.require_capture, require_ja=args.require_ja)
 
 
 def cmd_import_models(args) -> int:

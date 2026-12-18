@@ -114,6 +114,11 @@ def app_root() -> Path:
     return Path(base) / "LocalTranscript"
 
 
+# 日本語専用モデル（Haas-ja v1.0、Apache-2.0）。sherpa-onnx 公式の配布物をそのまま使う
+JA_MODEL_FOLDER = "sherpa-onnx-nemo-haas-ja-v1.0-int8"
+JA_ASR_CHOICES = ("haas", "whisper")
+
+
 @dataclass
 class VadSettings:
     """発話検出（RT-02, RT-03）。1フレーム = 512サンプル = 32ミリ秒。"""
@@ -141,8 +146,10 @@ class Settings:
     whisper_model: str = "small"  # モデル名、models_dir 内のフォルダー名、またはパス
     whisper_compute_type: str = "int8"
     cpu_threads: int = 0
-    # 日本語専用の速い音声認識（試作。asr_ja.py）。models_dir 内のフォルダー名かパス。空なら全部 Whisper
-    ja_model: str = ""
+    # 日本語の認識方式: "haas"（日本語専用の速いモデル。asr_ja.py）か "whisper"。
+    # 英語・日英自動判定は常に Whisper。haas のモデルがなければ Whisper を使う
+    ja_asr: str = "haas"
+    ja_model: str = JA_MODEL_FOLDER  # 日本語専用モデル: models_dir 内のフォルダー名かパス
     translation_interim_sec: float = 4.0  # 仮訳を要求する間隔（TR-02）
     mt_ja_en: str = "opus-mt-ja-en"
     mt_en_ja: str = "opus-mt-en-jap"
@@ -161,6 +168,8 @@ class Settings:
             raise ValueError("区切り間隔は1～240分の整数で指定してください")
         for name in ("mic_direction", "pc_direction", "file_direction"):
             parse_direction(getattr(self, name))
+        if self.ja_asr not in JA_ASR_CHOICES:
+            raise ValueError("日本語の認識方式は " + " / ".join(JA_ASR_CHOICES) + " のどれかです")
         for name in ("hallucination_extra", "glossary", "replacements"):
             if not isinstance(getattr(self, name), list) or not all(isinstance(x, str) for x in getattr(self, name)):
                 raise ValueError(f"{name} は文字列の並びで指定してください")
@@ -177,6 +186,9 @@ class Settings:
 
     def models_path(self) -> Path:
         return Path(self.models_dir) if self.models_dir else app_root() / "models"
+
+    def ja_model_path(self) -> Path:
+        return self.resolve_model(self.ja_model or JA_MODEL_FOLDER)
 
     def resolve_model(self, name: str) -> Path:
         p = Path(name)

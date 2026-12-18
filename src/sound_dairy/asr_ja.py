@@ -111,6 +111,7 @@ class HybridAsr:
         self.ja = ja
         self._whisper_factory = whisper_factory
         self._whisper = None
+        self._whisper_error: Optional[Exception] = None
         self._lock = threading.Lock()
 
     @property
@@ -120,10 +121,26 @@ class HybridAsr:
                 self._whisper = self._whisper_factory()
             return self._whisper
 
+    def whisper_available(self) -> bool:
+        """Whisper を読み込めるか（読み込めなかったことは覚えておき、何度も試さない）。"""
+        if self._whisper is not None:
+            return True
+        if self._whisper_error is not None:
+            return False
+        try:
+            _ = self.whisper
+            return True
+        except Exception as e:  # noqa: BLE001
+            self._whisper_error = e
+            return False
+
     def transcribe(self, audio, language=None, prompt=None, skip_before=0.0, fast=False) -> AsrResult:
         prob, uncertain = 1.0, False
         if language is None:
-            language, prob, uncertain = self.whisper.detect(audio)
+            if self.whisper_available():
+                language, prob, uncertain = self.whisper.detect(audio)
+            else:  # Whisper が未導入なら日英の判定はできないので、日本語として扱う
+                language, prob, uncertain = "ja", 0.0, True
         if language == "ja":
             r = self.ja.transcribe(audio, "ja", prompt, skip_before, fast)
             r.language_prob, r.uncertain = prob, uncertain

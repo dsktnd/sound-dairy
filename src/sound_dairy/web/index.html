@@ -108,6 +108,11 @@
       <label>PC音声（出力機器） <select id="set-pc-dev"></select></label>
 
       <h2>認識の精度</h2>
+      <label>日本語の文字起こし <select id="set-ja-asr">
+        <option value="haas">日本語専用モデル（速くて正確・おすすめ）</option>
+        <option value="whisper">Whisper（英語と同じモデル）</option>
+      </select></label>
+      <p class="hint wide">日本語専用モデルは日本語だけを認識します。英語と日英の自動判定には Whisper を使います。</p>
       <label class="wide">用語集（1 行に 1 語。人名・製品名・専門用語を音声認識のヒントにします）
         <textarea id="set-glossary" rows="5" placeholder="藤田&#10;Sound Dairy&#10;CTranslate2"></textarea></label>
       <label class="wide">置換リスト（「認識された語 =&gt; 正しい表記」。正規表現は「re:」で始めます）
@@ -120,7 +125,7 @@
         <button type="submit" class="primary">保存</button>
         <span id="settings-msg" class="muted"></span>
       </div>
-      <p class="hint">区切り間隔と翻訳の既定は次の記録から、用語集・置換リストは次の発話から反映します。</p>
+      <p class="hint">日本語の文字起こしの方式は次の記録から、区切り間隔と翻訳の既定は次の記録から、用語集・置換リストは次の発話から反映します。</p>
       <p class="hint">データの保存先: <span id="home-path"></span> <button type="button" id="open-home" class="small">開く</button></p>
     </form>
   </section>

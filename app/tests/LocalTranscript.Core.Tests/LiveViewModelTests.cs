@@ -198,6 +198,20 @@ public class ModelsViewModelTests
     }
 
     [Fact]
+    public async Task Japanese_model_alone_is_enough_to_start()
+    {
+        var engine = new FakeEngine
+        {
+            Reply = (cmd, _) => cmd == "models"
+                ? new[] { Model("asr", false), Model("asr-ja", true, true), Model("summary", false) }
+                : null,
+        };
+        var vm = new ModelsViewModel(engine, new FakeDownloader(), new FakeDialogs());
+        await vm.RefreshAsync();
+        Assert.True(vm.AsrReady);
+    }
+
+    [Fact]
     public void Launch_options_for_other_commands()
     {
         var o = EngineLaunchOptions.Resolve("/nonexistent", "/py", demo: true, home: "/h");

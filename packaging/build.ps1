@@ -25,6 +25,7 @@ param(
     # 処理エンジンに同梱する Python。ビルド用の Python と同じ 3.x にする（python.org が Windows 版を配布している版）
     [string]$EmbedPython = "3.12.10",
     [switch]$SkipTranslationModels,
+    [switch]$SkipJaModel,
     [switch]$SkipPortable,
     [switch]$SkipInstaller
 )
@@ -84,6 +85,14 @@ if (-not $SkipTranslationModels) {
     Run $Py @("-m", "sound_dairy", "models", "--download", "ja-en", "en-ja")
     Remove-Item Env:\SOUND_DAIRY_HOME
 }
+# 日本語専用モデル（Haas-ja、sherpa-onnx 公式の配布物。変換なし）
+$JaModel = "sherpa-onnx-nemo-haas-ja-v1.0-int8"
+if (-not $SkipJaModel) {
+    Step "日本語専用モデル（Haas-ja）"
+    $env:SOUND_DAIRY_HOME = $ModelHome
+    Run $Py @("-m", "sound_dairy", "models", "--download", "asr-ja")
+    Remove-Item Env:\SOUND_DAIRY_HOME
+}
 
 # --- 3. 処理エンジン（Python 公式の埋め込み用配布物） ------------------------------------
 Step "処理エンジン（Python $EmbedPython 埋め込み用配布物）"
@@ -132,7 +141,7 @@ $EngineArgs = @("-X", "utf8", "-m", "sound_dairy")
 Step "処理エンジンの自己診断"
 $env:SOUND_DAIRY_HOME = Join-Path $Build "selftest-home"
 $env:HF_HUB_OFFLINE = "1"
-Run $EnginePy ($EngineArgs + @("selftest", "--require-llama", "--require-capture"))
+Run $EnginePy ($EngineArgs + @("selftest", "--require-llama", "--require-capture", "--require-ja"))
 Remove-Item Env:\HF_HUB_OFFLINE
 
 Step "画面アプリとの通信確認（同梱の Python・デモモード）"
@@ -160,6 +169,12 @@ if (Test-Path $Models) {
         Copy-Item $src (Join-Path $App "models\$m") -Recurse
     }
 }
+if (-not $SkipJaModel) {
+    $src = Join-Path $Models $JaModel
+    if (-not (Test-Path (Join-Path $src "tokens.txt"))) { throw "日本語専用モデルがありません: $src" }
+    New-Item -ItemType Directory -Force (Join-Path $App "models") | Out-Null
+    Copy-Item $src (Join-Path $App "models\$JaModel") -Recurse
+}
 Copy-Item THIRD_PARTY_NOTICES.md $App
 # インストーラーの説明画面用（Inno Setup は BOM 付き UTF-8 のテキストを読む）
 $notices = Get-Content THIRD_PARTY_NOTICES.md -Raw -Encoding UTF8
@@ -167,9 +182,11 @@ $notices = Get-Content THIRD_PARTY_NOTICES.md -Raw -Encoding UTF8
 
 # 同梱版での結合確認（処理エンジンが同梱モデルを見つけられるか）
 $env:SOUND_DAIRY_HOME = Join-Path $Build "selftest-home"
-$out = & (Join-Path $App "engine\python.exe") @EngineArgs selftest
+$out = & (Join-Path $App "engine\python.exe") @EngineArgs selftest --require-ja
 $out | Write-Host
+if ($LASTEXITCODE -ne 0) { throw "同梱版の自己診断に失敗しました" }
 if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "同梱した翻訳モデルが見つかりません" }
+if (-not $SkipJaModel -and -not ($out -match "日本語専用モデルで認識できました")) { throw "同梱した日本語専用モデルで認識できません" }
 Remove-Item Env:\SOUND_DAIRY_HOME
 
 # --- 5. ポータブル版 ------------------------------------------------------------------
@@ -189,8 +206,10 @@ if (-not $SkipPortable) {
     # 展開後と同じ配置で、処理エンジンが起動し、data\ をデータの場所に選び、同梱モデルを見つけられることを確かめる
     $PortableData = Join-Path $Portable "data"
     $PortablePy = Join-Path $Portable "engine\python.exe"
-    $out = & $PortablePy @EngineArgs selftest
+    $out = & $PortablePy @EngineArgs selftest --require-ja
     $out | Write-Host
+    if ($LASTEXITCODE -ne 0) { throw "ポータブル版の自己診断に失敗しました" }
+    if (-not $SkipJaModel -and -not ($out -match "モデル asr-ja: .*（同梱）")) { throw "ポータブル版で同梱の日本語専用モデルが見つかりません" }
     if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "ポータブル版で同梱の翻訳モデルが見つかりません" }
     if (-not (Test-Path $PortableData)) { throw "ポータブル版のデータの場所（data）が使われていません" }
 

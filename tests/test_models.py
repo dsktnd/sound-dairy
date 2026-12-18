@@ -51,7 +51,7 @@ def test_serve_models_command(make_engine, tmp_path):
     e = make_engine()
     e.settings.models_dir = str(tmp_path / "m")
     keys = [m["key"] for m in _dispatch(e, "models", {})]
-    assert keys == ["asr", "ja-en", "en-ja", "summary"]
+    assert keys == ["asr", "asr-ja", "ja-en", "en-ja", "summary"]
     src = tmp_path / "src"
     make_opus(src / "opus-mt-ja-en")
     assert _dispatch(e, "models_import", {"path": str(src)}) == ["ja-en"]

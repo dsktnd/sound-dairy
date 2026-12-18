@@ -58,6 +58,7 @@ class Engine:
         self.store = Store(self.root / "history.sqlite3")
         self.writer = RecordWriter(self.store)
         self._asr_factory = asr_factory or self._default_asr
+        self._asr_stale = False
         self._translator_factory = translator_factory or self._default_translator
         self._vad_factory = vad_factory or self._default_vad
         self._asr = None
@@ -84,13 +85,16 @@ class Engine:
         def whisper():
             return WhisperAsr(whisper_model_arg(s), compute_type=s.whisper_compute_type, cpu_threads=s.cpu_threads)
 
-        if s.ja_model:
-            from .asr_ja import HybridAsr, SherpaJaAsr
+        if s.ja_asr == "haas":
+            from .models import sherpa_installed
 
-            path = s.resolve_model(s.ja_model)
-            if not path.exists():
-                raise FileNotFoundError(f"日本語専用モデルが見つかりません: {path}")
-            return HybridAsr(SherpaJaAsr(path, threads=s.cpu_threads), whisper)
+            path = s.ja_model_path()
+            if sherpa_installed(path):
+                from .asr_ja import HybridAsr, SherpaJaAsr
+
+                return HybridAsr(SherpaJaAsr(path, threads=s.cpu_threads), whisper)
+            self.emit({"type": "status", "message": "日本語専用モデルが未導入のため、日本語も Whisper で"
+                       "文字起こしします（「モデル」で取得できます）"})
         return whisper()
 
     def _default_translator(self):
@@ -127,15 +131,16 @@ class Engine:
         """「開始」時の確認。必要なモデルがなければ入力を開く前に止める。"""
         from .settings import parse_direction
 
+        if self._asr_stale:
+            self.reset_models()
         asr = self.asr
-        from .settings import parse_direction as _pd
-
-        if hasattr(asr, "whisper") and any(_pd(d)[0] != "ja" for d in directions):
-            try:
-                _ = asr.whisper  # 英語・自動判定に使う Whisper も開始前に確かめる
-            except Exception as e:  # noqa: BLE001
-                raise RuntimeError("英語・日英自動判定に使う文字起こしモデル（Whisper）を読み込めません。"
-                                   f"「モデル」で取得してください（{type(e).__name__}）") from e
+        if hasattr(asr, "whisper_available"):
+            langs = [parse_direction(d)[0] for d in directions]
+            if any(lang != "ja" for lang in langs) and not asr.whisper_available():
+                if "en" in langs:
+                    raise RuntimeError("英語の文字起こしに使うモデル（Whisper）が未導入です。「モデル」で取得してください")
+                self.emit({"type": "status", "message": "Whisper が未導入のため日英の自動判定はできません。"
+                           "日本語として文字起こしします（英語も使うなら「モデル」で取得してください）"})
         tr = self.translator
         if hasattr(tr, "model_dirs") and any(parse_direction(d)[1] for d in directions):
             missing = [str(p) for p in tr.model_dirs.values() if not (Path(p) / "model.bin").exists()]
@@ -145,12 +150,15 @@ class Engine:
         if not self.settings.resolve_model(self.settings.llm_model).exists() and self._llm_is_default:
             self.emit({"type": "status", "message": "要約モデルが未導入のため、要約は作成されません（本文は保存します）"})
 
-    def reset_models(self) -> None:
-        """モデルの導入後に読み込み直す（実行中の記録がないときだけ）。"""
+    def reset_models(self) -> bool:
+        """モデルの導入後・認識方式の変更後に読み込み直す（実行中の記録がないときだけ）。"""
         with self._model_lock:
             if not (self.live and self.live.state != "stopped") and not self.file_job:
                 self._asr = None
                 self._translator = None
+                self._asr_stale = False
+                return True
+            return False
 
     @property
     def translator(self):
@@ -375,7 +383,11 @@ class Engine:
         for k, v in values.items():
             s.set_value(k, v)
         s.save(self.root / "settings.json")
+        asr_changed = any(getattr(s, k) != getattr(self.settings, k)
+                          for k in ("ja_asr", "ja_model", "whisper_model", "whisper_compute_type", "cpu_threads"))
         self.settings = s
+        if asr_changed and not self.reset_models():
+            self._asr_stale = True  # 記録中なので、次の開始時に読み込み直す
         self.text_rules.update(s)  # 用語集・置換リストは実行中の記録にも次の発話から反映する
         return self.settings_dict()
 

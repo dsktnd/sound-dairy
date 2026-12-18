@@ -358,6 +358,7 @@ async function loadSettings() {
   $("set-glossary").value = (s.glossary || []).join("\n");
   $("set-replacements").value = (s.replacements || []).join("\n");
   $("set-halluc").checked = !!s.hallucination_filter;
+  $("set-ja-asr").value = s.ja_asr || "haas";
   $("set-halluc-extra").value = (s.hallucination_extra || []).join("\n");
   let devices = { mic: [], pc: [] };
   try { devices = await api("devices"); } catch (e) { $("settings-msg").textContent = "入力機器の一覧を取得できません: " + e.message; }
@@ -378,9 +379,11 @@ $("settings-form").addEventListener("submit", async (ev) => {
       mic_device: $("set-mic-dev").value || null, pc_device: $("set-pc-dev").value || null,
       glossary: lines("set-glossary"), replacements: lines("set-replacements"),
       hallucination_filter: $("set-halluc").checked, hallucination_extra: lines("set-halluc-extra"),
+      ja_asr: $("set-ja-asr").value,
     } });
     state.settings = s;
     applyDefaults();
+    updateReadiness().catch(() => {});
     msg.textContent = "保存しました";
   } catch (e) {
     msg.textContent = e.message; // 置換リストの書き方の誤りなど
@@ -515,10 +518,16 @@ function connect() {
 }
 
 async function updateReadiness() {
-  const missing = (await api("models")).filter((m) => !m.installed && m.key === "asr");
+  const list = await api("models");
+  const has = (key) => list.some((m) => m.key === key && m.installed);
+  const s = state.settings || {};
+  const jaReady = s.ja_asr !== "whisper" && has("asr-ja");
   const n = $("notice");
-  if (missing.length && !state.info.demo) {
-    n.textContent = "文字起こしモデルが未導入です。「モデル」タブで取得してください（初回のみ・約 480 MB）。";
+  if (!has("asr") && !jaReady && !state.info.demo) {
+    n.textContent = "文字起こしモデルが未導入です。「モデル」タブで取得してください（初回のみ）。";
+    n.hidden = false;
+  } else if (!has("asr") && !state.info.demo) {
+    n.textContent = "日本語はすぐに文字起こしできます。英語と日英の自動判定を使うときは、「モデル」タブで Whisper を取得してください（約 480 MB）。";
     n.hidden = false;
   } else if (state.info.demo) {
     n.textContent = "デモモードです。音声機器とモデルの代わりに、決まった音と文を使います。";

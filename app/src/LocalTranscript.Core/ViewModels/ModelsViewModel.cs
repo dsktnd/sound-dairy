@@ -58,7 +58,8 @@ public sealed class ModelsViewModel : ObservableObject
     }
 
     public string Summary { get => _summary; private set => Set(ref _summary, value); }
-    public bool AsrReady => Items.Any(i => i.Key == "asr" && i.Installed);
+    // 文字起こしは Whisper か日本語専用モデル（asr-ja）のどちらかがあれば始められる
+    public bool AsrReady => Items.Any(i => (i.Key == "asr" || i.Key == "asr-ja") && i.Installed);
     private IEnumerable<ModelItem> Missing => Items.Where(i => !i.Installed);
 
     /// <summary>導入状況が変わった（処理プロセス側はモデルを読み込み直す）。</summary>

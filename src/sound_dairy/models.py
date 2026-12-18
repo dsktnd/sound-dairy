@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List
 
-from .settings import Settings
+from .settings import JA_MODEL_FOLDER, Settings
+
+SHERPA_RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
 
 
 @dataclass
@@ -20,8 +22,9 @@ class ModelSpec:
     folder: str  # models_dir 内の保存名
     repo: str  # 配布元（Hugging Face）
     size: str
-    kind: str  # whisper / opus / gguf
+    kind: str  # whisper / opus / gguf / sherpa
     filename: str = ""
+    url: str = ""  # Hugging Face 以外の配布元（sherpa-onnx の公式リリース）
 
 
 def model_specs(s: Settings) -> List[ModelSpec]:
@@ -29,6 +32,8 @@ def model_specs(s: Settings) -> List[ModelSpec]:
     return [
         ModelSpec("asr", "文字起こし", f"faster-whisper-{whisper}" if "/" not in whisper and not Path(whisper).is_absolute() else whisper,
                   f"Systran/faster-whisper-{whisper}", "約 480 MB（small）", "whisper"),
+        ModelSpec("asr-ja", "文字起こし 日本語（高速）", s.ja_model or JA_MODEL_FOLDER, "k2-fsa/sherpa-onnx（Haas-ja v1.0）",
+                  "約 660 MB", "sherpa", url=f"{SHERPA_RELEASE}/{JA_MODEL_FOLDER}.tar.bz2"),
         ModelSpec("ja-en", "翻訳 日→英", s.mt_ja_en, "Helsinki-NLP/opus-mt-ja-en", "約 80 MB（変換後）", "opus"),
         ModelSpec("en-ja", "翻訳 英→日", s.mt_en_ja, "Helsinki-NLP/opus-mt-en-jap", "約 80 MB（変換後）", "opus"),
         ModelSpec("summary", "要約", s.llm_model, "Qwen/Qwen3-4B-GGUF", "約 2.5 GB", "gguf",
@@ -53,6 +58,8 @@ def is_installed(s: Settings, spec: ModelSpec) -> bool:
         return p.is_file()
     if spec.kind == "opus":
         return (p / "model.bin").exists() and (p / "source.spm").exists()
+    if spec.kind == "sherpa":
+        return sherpa_installed(p)
     return (p / "model.bin").exists()
 
 
@@ -65,16 +72,66 @@ def whisper_model_arg(s: Settings) -> str:
     return s.whisper_model
 
 
+def sherpa_installed(folder: Path) -> bool:
+    from .asr_ja import describe_model
+
+    try:
+        describe_model(folder)
+        return True
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def _download_sherpa(spec: ModelSpec, dest: Path, log=print) -> None:
+    """sherpa-onnx の公式リリースから tar.bz2 を取り、展開してから dest に置く（途中で止まっても壊れたまま残さない）。"""
+    import tarfile
+    import tempfile
+    import urllib.request
+
+    with tempfile.TemporaryDirectory(prefix="sherpa-", dir=str(dest.parent)) as work:
+        arc = Path(work) / "model.tar.bz2"
+        with urllib.request.urlopen(spec.url, timeout=60) as r, open(arc, "wb") as f:
+            total, got, last = int(r.headers.get("Content-Length") or 0), 0, -1
+            while chunk := r.read(1 << 20):
+                f.write(chunk)
+                got += len(chunk)
+                pct = got * 100 // total if total else -1
+                if pct >= 0 and pct // 10 != last:
+                    last = pct // 10
+                    log(f"  {pct}%（{got / 1e6:.0f} / {total / 1e6:.0f} MB）")
+        log("  展開中")
+        out = Path(work) / "out"
+        with tarfile.open(arc) as tar:
+            tar.extractall(out, filter="data")
+        arc.unlink()
+        dirs = [d for d in out.iterdir() if d.is_dir()]
+        src = dirs[0] if len(dirs) == 1 and not any(out.glob("*.onnx")) else out
+        for junk in ("test_wavs",):  # 動作確認用の音声は不要
+            shutil.rmtree(src / junk, ignore_errors=True)
+        if not sherpa_installed(src):
+            raise RuntimeError(f"取得したモデルの形式が想定と違います: {spec.url}")
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.move(str(src), str(dest))
+
+
 def download(s: Settings, spec: ModelSpec, log=print) -> Path:
     """配布元から取得する。OPUS-MT は CTranslate2 形式へ変換する（transformers が必要）。"""
-    from huggingface_hub import hf_hub_download, snapshot_download
-
     dest = s.models_path() / spec.folder  # 取得先は常に利用者のモデルフォルダー
     dest.parent.mkdir(parents=True, exist_ok=True)
     log(f"取得中: {spec.purpose} {spec.repo} → {dest}")
-    if spec.kind == "whisper":
+    if spec.kind == "sherpa":
+        if is_installed(s, spec):
+            log(f"  {spec.purpose} は導入済みです")
+            return model_path(s, spec)
+        _download_sherpa(spec, dest, log)
+    elif spec.kind == "whisper":
+        from huggingface_hub import snapshot_download
+
         snapshot_download(spec.repo, local_dir=str(dest))
     elif spec.kind == "gguf":
+        from huggingface_hub import hf_hub_download
+
         hf_hub_download(spec.repo, spec.filename, local_dir=str(dest.parent))
         got = dest.parent / spec.filename
         if got != dest:
@@ -94,6 +151,8 @@ def download(s: Settings, spec: ModelSpec, log=print) -> Path:
                 "OPUS-MT の変換には transformers と torch が必要です（pip install 'sound-dairy[convert]'）"
             ) from e
         import tempfile
+
+        from huggingface_hub import snapshot_download
 
         with tempfile.TemporaryDirectory(prefix="opus-mt-") as work:
             src = Path(snapshot_download(spec.repo, local_dir=work))

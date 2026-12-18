@@ -12,6 +12,7 @@ Local Transcript は、音声・本文を外部に送らず、この PC の中�
 |---|---|---|---|
 | OPUS-MT ja-en（CTranslate2 形式に変換） | 翻訳 日→英 | Helsinki-NLP/opus-mt-ja-en | CC BY 4.0（表示が必要） |
 | OPUS-MT en-jap（同上） | 翻訳 英→日 | Helsinki-NLP/opus-mt-en-jap | CC BY 4.0（表示が必要） |
+| Haas-ja v1.0（sherpa-onnx 形式・int8） | 文字起こし 日本語 | Third Intelligence（変換・配布: k2-fsa/sherpa-onnx） | Apache License 2.0 |
 | Silero VAD（faster-whisper に同梱） | 発話検出 | snakers4/silero-vad | MIT |
 
 OPUS-MT: Jörg Tiedemann and Santhosh Thottingal, "OPUS-MT — Building open translation services for the World", EAMT 2020.
@@ -34,6 +35,7 @@ OPUS-MT: Jörg Tiedemann and Santhosh Thottingal, "OPUS-MT — Building open tra
 | faster-whisper | MIT |
 | CTranslate2 | MIT |
 | ONNX Runtime | MIT |
+| sherpa-onnx | Apache License 2.0 |
 | PyAV / FFmpeg（PyAV のバイナリに含まれる） | BSD-3-Clause / LGPL 2.1 以降（確認要: 同梱ビルドの構成） |
 | SentencePiece | Apache License 2.0 |
 | tokenizers / huggingface_hub | Apache License 2.0 |

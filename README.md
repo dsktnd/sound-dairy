@@ -18,6 +18,8 @@
 |---|---|---|
 | `vad.py` | Silero VAD（faster-whisper 同梱の ONNX）を 32 ms 単位で実行。無音待機、暫定・確定、20 秒での途中確定 | RT-01～03 |
 | `asr.py` | faster-whisper（small・CPU INT8）。日英自動判定と「言語要確認」 | DEV-01, TR-01 |
+| `asr_ja.py` | 日本語専用の速いモデル（Haas-ja、sherpa-onnx）。日本語は Haas-ja、英語・判定は Whisper に振り分け | DEV-01 |
+| `bench.py` | 音声認識の速さと文字誤り率の計測（`sound-dairy bench`） | — |
 | `translate.py` | OPUS-MT（CTranslate2 形式）で日↔英 | TR-01, TR-02 |
 | `summarize.py` | llama.cpp ＋ Qwen3-4B で区間要約。待ち行列は履歴に保存し、再起動後に再開 | OUT-03 |
 | `store.py` | SQLite の内部履歴。発話 ID で二重登録を防ぐ | OUT-01 |
@@ -44,8 +46,28 @@
 配布フォルダーに `portable.txt` があると、記録・履歴・設定・取得したモデルをすべて
 そのフォルダーの `data\` に保存し、PC 本体（`%LOCALAPPDATA%`）には書き込みません。フォルダーごとコピーすれば
 別の PC へ移せ、フォルダーごと削除すれば消えます。書き込めない場所（`C:\Program Files` など）に展開した場合は、
-通常の保存先を使います。文字起こしと要約のモデルは同梱していないため、初回の「モデル」タブで
-取得または取り込みを行います（翻訳モデルは同梱済み）。詳しくは同梱の「はじめにお読みください.txt」を参照してください。
+通常の保存先を使います。日本語の文字起こし（Haas-ja）と翻訳のモデルは同梱済みで、展開してすぐ使えます。
+英語・日英自動判定の文字起こし（Whisper）と要約のモデルは、初回の「モデル」タブで取得または取り込みを行います。詳しくは同梱の「はじめにお読みください.txt」を参照してください。
+
+## 日本語の文字起こし（日本語専用モデル）
+
+日本語は既定で日本語専用モデル **Haas-ja v1.0**（Apache-2.0、sherpa-onnx 形式）で文字起こしします。
+英語と日英の自動判定は Whisper を使います（自動判定では Whisper で言語を判定してから振り分けます）。
+「設定」→「日本語の文字起こし」（`ja_asr`）で `whisper` を選ぶと、以前と同じく全部 Whisper になります。
+
+FLEURS 日本語 40 発話での計測（GitHub の Windows 実行環境、2 コア 4 スレッド。`asr-bench` ワークフロー）:
+
+| 方式 | 速さ（実時間比） | 1 発話の待ち時間（中央値） | 文字誤り率 |
+|---|---:|---:|---:|
+| Whisper small（beam 5） | 3.7 倍速 | 3.4 秒 | 12.8% |
+| Whisper small（beam 1） | 4.2 倍速 | 3.0 秒 | 13.7% |
+| **Haas-ja v1.0（int8）** | **8.4 倍速** | **1.4 秒** | **4.5%** |
+
+手元の音声で測るには、音声と同じ名前の `.txt`（正解の文章）を置いたフォルダーを指定します:
+
+```bash
+sound-dairy bench --folder ./my-audio --engine whisper:small --engine sherpa:sherpa-onnx-nemo-haas-ja-v1.0-int8
+```
 
 ## 認識の精度を上げる設定
 

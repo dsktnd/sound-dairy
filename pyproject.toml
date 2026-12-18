@@ -1,6 +1,6 @@
 [project]
 name = "sound-dairy"
-version = "0.3.0"
+version = "0.4.0"
 description = "端末内で完結する日英の文字起こし・翻訳・要約エンジン（Windows 文字起こしアプリの処理プロセス）"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -11,14 +11,16 @@ dependencies = [
     "ctranslate2>=4.0",
     "sentencepiece>=0.2",
     "numpy",
+    # 日本語専用の速い音声認識（Haas-ja）。sherpa-onnx の Python 拡張（exe は使わない）
+    "sherpa-onnx>=1.12",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest"]
 # ライブ記録の音声取得（マイク・WASAPI ループバック）。ブラウザ版（sound-dairy web）と CLI の live で使う
 live = ["soundcard>=0.4"]
-# 日本語専用の速い音声認識（試作。sherpa-onnx の Python 拡張。exe は使わない）
-ja = ["sherpa-onnx>=1.10"]
+# 以前の名前（sherpa-onnx は必須の依存に移した）
+ja = []
 # 区間要約（llama.cpp）
 summary = ["llama-cpp-python>=0.3"]
 # 初回の OPUS-MT → CTranslate2 変換
