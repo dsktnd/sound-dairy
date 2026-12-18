@@ -63,7 +63,8 @@ class SherpaJaAsr:
         import os
 
         d = describe_model(Path(folder))
-        n = threads or max(1, min(8, (os.cpu_count() or 4)))
+        # 音声の取得・発話検出の分を 1 つ空けておく（全部使うと取得が遅れて音声が欠けることがある）
+        n = threads or max(1, min(4, (os.cpu_count() or 4) - 1))
         self.kind = d["kind"]
         self.hotwords = False
         if d["kind"] == "qwen3_asr":

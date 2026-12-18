@@ -4,6 +4,7 @@ import http.client
 import json
 import queue
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -181,3 +182,18 @@ def test_events_stream(web):
             assert json.loads(line[5:]) == {"type": "status", "message": "こんにちは"}
             break
     c.close()
+
+
+def test_stalled_input_is_reopened(web, monkeypatch):
+    app, server, events = web
+    monkeypatch.setattr(WebApp, "STALL_SEC", 0.3)
+    status, r, _ = request(server, "POST", "/api/cmd", {"cmd": "start_live", "mode": "mic"})
+    assert status == 200 and r["ok"]
+    first = FakeCapture.opened[-1]
+    first.last_audio = 0.0  # 音声が届かなくなった
+    deadline = time.monotonic() + 5
+    while len(FakeCapture.opened) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(FakeCapture.opened) == 2 and first.stopped
+    assert app.captures["mic"] is FakeCapture.opened[-1]
+    request(server, "POST", "/api/cmd", {"cmd": "stop_live"})

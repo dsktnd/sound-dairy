@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 import numpy as np
 
 from . import __version__
+from .diag import diag, disable_console_quick_edit, install_warning_hook
 from .engine import Engine, _dispatch
 from .settings import (DIRECTION_LABELS, DIRECTIONS, INTERVAL_PRESETS, SAMPLE_RATE, SOURCE_LABELS,
                        app_root, portable_home)
@@ -147,6 +148,8 @@ class WebApp:
         self.hub.hooks.append(self._after_record)
         self.quit_requested = threading.Event()
         self._clean_uploads()
+        self._watchdog = threading.Thread(target=self._watch_captures, name="capture-watch", daemon=True)
+        self._watchdog.start()
 
     # --- 音声の取得 ---
     def _device(self, source: str) -> Optional[str]:
@@ -171,6 +174,7 @@ class WebApp:
             self.captures = opened
         for src, c in opened.items():
             c.start()
+            diag.write(f"入力機器を開きました: {src} = {getattr(c, 'name', '')}")
             self.hub.emit({"type": "device", "source": src, "name": getattr(c, "name", "")})
 
     def _close_captures(self) -> None:
@@ -182,15 +186,45 @@ class WebApp:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _on_audio(self, source: str, samples: np.ndarray) -> None:
+    def _on_audio(self, source: str, samples: np.ndarray, arrived: Optional[float] = None) -> None:
         live = self.engine.live
         if live is not None:
-            live.feed(source, samples)
+            live.feed(source, samples, arrived=arrived)
 
     def _on_capture_error(self, source: str, message: str) -> None:
+        diag.error(f"入力機器のエラー（{source}）: {message}")
         live = self.engine.live
         if live is not None and live.state == "listening":
             live.input_lost(source, message)
+
+    STALL_SEC = 5.0  # 入力機器から音声がこれだけ届かなければ開き直す
+
+    def _watch_captures(self) -> None:
+        """入力機器から音声が届かなくなった（機器・ドライバーの不調）ときに開き直す。"""
+        while not self.quit_requested.wait(1.0):
+            live = self.engine.live
+            if live is None or live.state != "listening":
+                continue
+            with self._cap_lock:
+                stalled = [(s, c) for s, c in self.captures.items()
+                           if time.monotonic() - getattr(c, "last_audio", time.monotonic()) > self.STALL_SEC]
+                for src, cap in stalled:
+                    label = SOURCE_LABELS.get(src, src)
+                    diag.error(f"{label}の音声が {self.STALL_SEC:.0f} 秒届かないため、入力機器を開き直します")
+                    try:
+                        cap.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        new = self.capture_factory(src, self._device(src), self._on_audio, self._on_capture_error)
+                        self.captures[src] = new
+                        new.start()
+                        if live.lost.get(src):
+                            live.input_restored(src)
+                        self.hub.emit({"type": "status", "message": f"{label}の音声が届かなくなったため、入力機器を開き直しました"})
+                    except Exception as e:  # noqa: BLE001
+                        self.captures.pop(src, None)
+                        self._on_capture_error(src, f"開き直せません: {e}")
 
     # --- ファイルの受け取り ---
     def save_upload(self, name: str, stream, length: int) -> Path:
@@ -276,6 +310,9 @@ class WebApp:
         }
 
     def command(self, cmd: str, m: dict):
+        if cmd in ("start_live", "pause", "resume", "stop_live", "mute", "set_direction"):
+            diag.write(f"操作: {cmd} " + json.dumps({k: v for k, v in m.items() if k not in ("name", "cmd", "id")},
+                                                  ensure_ascii=False))
         e = self.engine
         if cmd == "app_info":
             return self.info()
@@ -349,6 +386,7 @@ class WebApp:
         raise ValueError(f"不明なコマンド: {cmd}")
 
     def close(self) -> None:
+        self.quit_requested.set()
         self._close_captures()
         self.engine.close()
 
@@ -503,7 +541,16 @@ class WebServer:
 
 def run(engine_factory, demo: bool = False, port: int = DEFAULT_PORT, open_browser: bool = True,
         log=print) -> int:
+    disable_console_quick_edit()  # 黒いウィンドウのクリックで処理が止まらないようにする
+    install_warning_hook()
     app = WebApp(engine_factory, demo=demo)
+    try:
+        diag.configure(app.engine.root / "logs")
+        s = app.engine.settings
+        diag.write(f"Local Transcript {__version__}（{sys.platform}、Python {sys.version.split()[0]}、"
+                   f"CPU {os.cpu_count()} スレッド）日本語の認識 {s.ja_asr}" + ("（デモ）" if demo else ""))
+    except OSError:
+        pass
     server = WebServer(app, port)
     server.start()
     log(f"Local Transcript {__version__} を起動しました" + ("（デモモード）" if demo else ""))

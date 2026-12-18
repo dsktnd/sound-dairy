@@ -169,6 +169,9 @@ class RecordPipeline:
         try:
             res, direction, translate = self._recognize(chunk, final=True)
         except Exception as e:  # noqa: BLE001  認識失敗は欠落と区別して記録する
+            from .diag import diag
+
+            diag.error(f"認識に失敗（{chunk.source}、{chunk.duration:.1f} 秒）: {type(e).__name__}: {e}")
             self.store.add_event(self.record.id, chunk.t_start, "asr_failed", chunk.source, str(e))
             self.emit({**self._base(chunk), "type": "error", "kind": "asr_failed", "message": str(e)})
             return None

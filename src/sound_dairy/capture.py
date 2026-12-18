@@ -7,7 +7,9 @@ soundcard ライブラリを使い、Windows ではマイクと出力機器の�
 
 from __future__ import annotations
 
+import queue
 import threading
+import time
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
@@ -43,34 +45,89 @@ def open_device(source: str, name: Optional[str]):
 
 
 class CaptureThread:
+    """1 つの入力機器から音声を取り続ける。
+
+    機器からの読み取り（reader）と、発話検出などの処理（consumer）は別のスレッドにする。処理が一瞬
+    詰まっても読み取りを止めないため（止めると Windows の音声バッファがあふれ、音声が欠ける）。
+    受け取った時刻を音声と一緒に渡し、処理が遅れて届いても音声の時刻がずれないようにする。
+    """
+
+    MAX_BACKLOG = 600  # 60 秒分。これを超えたら古い音声から捨てる（処理が止まっているとき）
+
     def __init__(self, source: str, device_name: Optional[str],
-                 on_audio: Callable[[str, np.ndarray], None],
+                 on_audio: Callable[..., None],
                  on_error: Callable[[str, str], None]):
         self.source = source
         self.device = open_device(source, device_name)
         self.on_audio = on_audio
         self.on_error = on_error
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name=f"capture-{source}", daemon=True)
+        self._q: "queue.Queue" = queue.Queue(self.MAX_BACKLOG)
+        self._reader = threading.Thread(target=self._read, name=f"capture-{source}", daemon=True)
+        self._consumer = threading.Thread(target=self._consume, name=f"feed-{source}", daemon=True)
+        self.last_audio = time.monotonic()  # 最後に機器から音声を受け取った時刻（止まっていないかの確認用）
+        self.stats = {"blocks": 0, "dropped": 0}
 
     @property
     def name(self) -> str:
         return self.device.name
 
+    @property
+    def backlog(self) -> int:
+        return self._q.qsize()
+
     def start(self) -> None:
-        self._thread.start()
+        self.last_audio = time.monotonic()
+        self._reader.start()
+        self._consumer.start()
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=2)
+        self._reader.join(timeout=2)
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
+        self._consumer.join(timeout=2)
 
-    def _run(self) -> None:
+    def _read(self) -> None:
         try:
             with self.device.recorder(samplerate=SAMPLE_RATE, channels=1, blocksize=BLOCK) as rec:
                 while not self._stop.is_set():
                     data = rec.record(numframes=BLOCK)
-                    if len(data):
-                        self.on_audio(self.source, np.asarray(data, dtype=np.float32).mean(axis=1))
+                    if not len(data):
+                        continue
+                    now = time.monotonic()
+                    self.last_audio = now
+                    self.stats["blocks"] += 1
+                    item = (np.asarray(data, dtype=np.float32).mean(axis=1), now)
+                    try:
+                        self._q.put_nowait(item)
+                    except queue.Full:  # 処理が止まっている。古い音声を捨てて新しい音声を入れる
+                        try:
+                            self._q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        self.stats["dropped"] += 1
+                        self._q.put_nowait(item)
         except Exception as e:  # noqa: BLE001  機器の切断・権限不足
             if not self._stop.is_set():
                 self.on_error(self.source, str(e))
+        finally:
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def _consume(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None or self._stop.is_set():
+                return
+            samples, arrived = item
+            try:
+                self.on_audio(self.source, samples, arrived)
+            except Exception as e:  # noqa: BLE001  処理の失敗で音声の取得を止めない
+                from .diag import diag
+
+                diag.error(f"音声の処理に失敗（{self.source}）: {type(e).__name__}: {e}")

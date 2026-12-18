@@ -245,3 +245,47 @@ def test_missing_audio_without_timestamps_resyncs_to_clock(make_engine):
     info = e.stop_live()
     u = e.store.utterances(info["record_id"])[0]
     assert u["t_start"] == pytest.approx(30.0, abs=0.3)
+
+
+def test_processing_stall_with_arrival_times_is_not_split(make_engine):
+    """処理が詰まって音声がまとめて処理されても、受け取った時刻があれば発話は切れない。"""
+    import time as _time
+
+    e = make_engine()
+    clock, mono = manual_clock()
+    s = e.start_live("mic", ticker=False, clock=clock)
+    audio = np.concatenate([silence(0.5), tone(3), silence(1.5)])
+    blocks = [audio[i:i + 1600] for i in range(0, len(audio), 1600)]
+    for b in blocks[:15]:  # 1.5 秒は普通に届く
+        mono.t += 0.1
+        s.feed("mic", b, arrived=_time.monotonic())
+    stall = 1.5  # 処理が 1.5 秒止まり、その間に届いていた音声をまとめて処理する
+    mono.t += stall
+    for k, b in enumerate(blocks[15:]):
+        late = max(0.0, stall - (k + 1) * 0.1)
+        if late == 0.0:
+            mono.t += 0.1
+        s.feed("mic", b, arrived=_time.monotonic() - late)
+    s._asr.join(5)
+    info = e.stop_live()
+    utts = e.store.utterances(info["record_id"])
+    assert len(utts) == 1 and utts[0]["text"] == "発話2.8秒です。"  # 止まらなかったときと同じ
+
+
+def test_short_audio_loss_during_speech_is_filled(make_engine):
+    """機器からの音声が少し欠けても（0.6 秒）、発話を途中で確定させない。"""
+    e = make_engine()
+    clock, mono = manual_clock()
+    s = e.start_live("mic", ticker=False, clock=clock)
+    for b in [silence(0.5), tone(1.0)]:
+        for i in range(0, len(b), 1600):
+            mono.t += 0.1
+            s.feed("mic", b[i:i + 1600])
+    mono.t += 0.6  # 0.6 秒分が届かない
+    for b in [tone(1.0), silence(1.5)]:
+        for i in range(0, len(b), 1600):
+            mono.t += 0.1
+            s.feed("mic", b[i:i + 1600])
+    s._asr.join(5)
+    info = e.stop_live()
+    assert len(e.store.utterances(info["record_id"])) == 1

@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 
 from .audio_io import AudioInfo, probe
+from .diag import diag
 from .filejob import FileJob
 from .live import MODES, LiveSession
 from .output import RecordWriter, record_folder_name
@@ -92,6 +94,7 @@ class Engine:
             if sherpa_installed(path):
                 from .asr_ja import HybridAsr, SherpaJaAsr
 
+                diag.write(f"文字起こし: 日本語は {path.name}、英語・判定は Whisper")
                 return HybridAsr(SherpaJaAsr(path, threads=s.cpu_threads), whisper)
             self.emit({"type": "status", "message": "日本語専用モデルが未導入のため、日本語も Whisper で"
                        "文字起こしします（「モデル」で取得できます）"})
@@ -119,8 +122,12 @@ class Engine:
             if self._asr is None:
                 self.emit({"type": "status", "message": "文字起こしモデルを読み込み中"})
                 try:
+                    t0 = time.monotonic()
                     self._asr = self._asr_factory()
+                    diag.write(f"文字起こしモデルを読み込みました（{type(self._asr).__name__}、"
+                               f"{time.monotonic() - t0:.1f} 秒）")
                 except Exception as e:  # noqa: BLE001
+                    diag.error(f"文字起こしモデルを読み込めません: {type(e).__name__}: {e}")
                     raise RuntimeError(
                         "文字起こしモデルを読み込めません。初回は `sound-dairy models --download` で"
                         f"モデルを準備してください（{type(e).__name__}）"

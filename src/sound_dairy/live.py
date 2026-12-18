@@ -19,6 +19,7 @@ import numpy as np
 
 from .pipeline import RecordPipeline, TranslateJob
 from .settings import SAMPLE_RATE, VadSettings
+from .diag import diag
 from .vad import Chunk, Segmenter
 
 MODES = {"mic": ("mic",), "pc": ("pc",), "both": ("mic", "pc")}
@@ -135,6 +136,9 @@ class LiveSession:
         self._ok_since: Optional[float] = None
         self._last_level: Dict[str, float] = {}
         self._last_clock = -1
+        self._stats = {s: self._new_stats() for s in self.sources}
+        self._last_diag = time.monotonic()
+        self._asr_time = [0.0, 0, 0.0]  # 合計秒・件数・最大秒
         self._asr = Worker("asr", self._asr_job)
         self._tr = Worker("translate", self._tr_job)
         self._stop_ticker = threading.Event()
@@ -201,20 +205,44 @@ class LiveSession:
         self.store.add_event(self.pipeline.record.id, self.clock.now(), "input_restored", source)
         self.emit({"type": "input_restored", "source": source})
 
-    def feed(self, source: str, samples: np.ndarray, t_start: Optional[float] = None) -> None:
-        """音声取得側から呼ぶ。t_start 省略時は受け取った時刻から逆算する。"""
+    FILL_GAP_SEC = 3.0  # 音声の欠けがこれ未満なら無音で埋めて発話を続ける。これ以上なら区切り直す
+
+    def feed(self, source: str, samples: np.ndarray, t_start: Optional[float] = None,
+             arrived: Optional[float] = None) -> None:
+        """音声取得側から呼ぶ。t_start 省略時は受け取った時刻（arrived: time.monotonic()。省略時は今）
+        から逆算する。"""
         if self.state != "listening" or self.muted.get(source) or self.lost.get(source):
             return
         samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+        st = self._stats[source]
+        st["samples"] += len(samples)
         with self._feed_locks[source]:
             seg = self.segmenters[source]
             if t_start is None:
-                # 時刻の指定がなければサンプル数で連続させる。まとめて届いても（取得側の遅れ）発話を
-                # 分断しない。時計より 0.5 秒以上遅れている（音声が届かなかった）ときだけ時計に合わせる。
-                est = max(0.0, self.clock.now() - len(samples) / SAMPLE_RATE)
+                # 音声はサンプル数で連続させる（処理が遅れてまとめて届いても発話を分断しない）。
+                # 受け取った時刻から見て 0.5 秒以上の欠け（機器からの音声が届かなかった）があれば、
+                # 短い欠けは無音で埋めて発話を続け、長い欠けのときだけ時計に合わせて区切り直す。
+                late = max(0.0, time.monotonic() - arrived) if arrived is not None else 0.0
+                est = max(0.0, self.clock.now() - late - len(samples) / SAMPLE_RATE)
                 expected = seg.now if seg.started else est
-                t_start = est if est - expected > Segmenter.GAP_SEC else expected
+                gap = est - expected
+                if gap > Segmenter.GAP_SEC:
+                    st["gaps"] += 1
+                    st["gap_sec"] += gap
+                    if gap < self.FILL_GAP_SEC:
+                        seg.feed(np.zeros(int(round(gap * SAMPLE_RATE)), dtype=np.float32), expected)
+                        t_start = seg.now
+                    else:
+                        t_start = est
+                else:
+                    t_start = expected
+            was = seg.in_speech
             seg.feed(samples, t_start)
+            if seg.in_speech and not was:
+                st["speech"] += 1
+        if len(samples):
+            peak = float(np.max(np.abs(samples)))
+            st["peak"] = max(st["peak"], peak)
         self._level(source, samples, seg)
 
     def stop(self, timeout: Optional[float] = None) -> dict:
@@ -253,7 +281,38 @@ class LiveSession:
                    "speech": seg.in_speech, "prob": round(seg.last_prob, 2),
                    "state": "認識中" if seg.in_speech else "無音待機"})
 
+    @staticmethod
+    def _new_stats() -> dict:
+        return {"samples": 0, "gaps": 0, "gap_sec": 0.0, "peak": 0.0, "speech": 0, "final": 0}
+
+    def _diag_summary(self) -> None:
+        """30 秒ごとの診断ログ。音声の届き方・発話の検出・認識の待ち時間（本文は書かない）。"""
+        now = time.monotonic()
+        span = now - self._last_diag
+        if span < 30.0:
+            return
+        self._last_diag = now
+        parts = []
+        for s, st in self._stats.items():
+            seg = self.segmenters[s]
+            db = 20 * np.log10(max(st["peak"], 1e-6))
+            parts.append(f"{s}: 受信 {st['samples'] / SAMPLE_RATE:.1f}秒/{span:.1f}秒 最大音量 {db:.0f}dB "
+                         f"発話 {st['speech']} 確定 {st['final']} 欠け {st['gaps']}回 {st['gap_sec']:.1f}秒 "
+                         f"検出確率 {seg.last_prob:.2f} 発話中 {'はい' if seg.in_speech else 'いいえ'}"
+                         + (" ミュート" if self.muted.get(s) else "") + (" 切断" if self.lost.get(s) else ""))
+            self._stats[s] = self._new_stats()
+        total, n, mx = self._asr_time
+        self._asr_time = [0.0, 0, 0.0]
+        disc = diag.take("discontinuity")
+        diag.write(f"[ライブ] 状態 {self.state} 経過 {self.clock.now():.0f}秒 | " + " | ".join(parts)
+                   + f" | 認識 {n}件 平均 {total / n if n else 0:.2f}秒 最大 {mx:.2f}秒 待ち {self._asr.pending}件"
+                   + f" 遅れ {self.delay_sec(self.clock.now()):.1f}秒"
+                   + (f" | 機器のデータ途切れ {disc}回" if disc else ""))
+
     def _on_chunk(self, chunk: Chunk) -> None:
+        st = self._stats.get(chunk.source)
+        if st is not None and chunk.kind == "final":
+            st["final"] += 1
         self.pipeline.note_chunk(chunk)
         if chunk.kind == "final":
             with self._inflight_lock:
@@ -267,6 +326,7 @@ class LiveSession:
             self._asr.put(0, chunk)
 
     def _asr_job(self, chunk: Chunk) -> None:
+        t0 = time.monotonic()
         try:
             if chunk.kind == "final":
                 job = self.pipeline.handle_final(chunk)
@@ -279,8 +339,13 @@ class LiveSession:
             else:
                 self.pipeline.handle_discard(chunk)
         except Exception as e:  # noqa: BLE001
+            diag.error(f"認識の処理に失敗（{chunk.source}・{chunk.kind}）: {type(e).__name__}: {e}")
             self.emit({"type": "error", "kind": "internal", "message": str(e)})
         finally:
+            dt = time.monotonic() - t0
+            self._asr_time[0] += dt
+            self._asr_time[1] += 1
+            self._asr_time[2] = max(self._asr_time[2], dt)
             if chunk.kind == "final":
                 with self._inflight_lock:
                     self._inflight.pop(chunk.key, None)
@@ -354,5 +419,7 @@ class LiveSession:
         while not self._stop_ticker.wait(0.25):
             try:
                 self.tick()
+                self._diag_summary()
             except Exception as e:  # noqa: BLE001
+                diag.error(f"時計の処理に失敗: {type(e).__name__}: {e}")
                 self.emit({"type": "error", "kind": "internal", "message": str(e)})
