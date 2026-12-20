@@ -17,6 +17,8 @@ import os
 import queue
 import re
 import secrets
+import select
+import socket
 import subprocess
 import sys
 import threading
@@ -85,6 +87,11 @@ class EventHub:
         with self._lock:
             self._subs.append(q)
         return q
+
+    def clients(self) -> int:
+        """接続中の画面の数。"""
+        with self._lock:
+            return len(self._subs)
 
     def unsubscribe(self, q: queue.Queue) -> None:
         with self._lock:
@@ -402,6 +409,18 @@ def _static(name: str) -> bytes:
     return resources.files("sound_dairy").joinpath("web", name).read_bytes()
 
 
+def _peer_closed(sock) -> bool:
+    """相手（画面）が接続を閉じたか。イベントの接続では画面から何も送られてこないので、
+    読めるのに 0 バイトなら閉じられている。"""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        if not readable:
+            return False
+        return sock.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
+
+
 def make_handler(app: WebApp, token: str, allowed_hosts: set):
     class Handler(BaseHTTPRequestHandler):
         server_version = "LocalTranscript"
@@ -471,12 +490,21 @@ def make_handler(app: WebApp, token: str, allowed_hosts: set):
                 self.end_headers()
                 self.wfile.write(b"retry: 2000\n\n")
                 self.wfile.flush()
+                idle = 0.0
                 while not app.quit_requested.is_set():
                     try:
-                        data = q.get(timeout=15)
+                        data = q.get(timeout=1.0)
                         self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+                        idle = 0.0
                     except queue.Empty:
+                        # 画面が閉じられたことにすぐ気づくよう、接続が切れていないか毎秒確かめる
+                        if _peer_closed(self.connection):
+                            break
+                        idle += 1.0
+                        if idle < 10:
+                            continue
                         self.wfile.write(b": keep-alive\n\n")
+                        idle = 0.0
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass
@@ -573,7 +601,16 @@ def run(engine_factory, demo: bool = False, port: int = DEFAULT_PORT, open_brows
             log("画面のウインドウが閉じられました。")
             app.quit_requested.set()
 
-        app_window = AppWindow(server.url, app.engine.root / "browser", closed)
+        def window_log(m):  # 開き方の記録（うまく開かないときの手がかり）。診断ログにも残す
+            diag.write(m)
+            log(f"  [{m}]")
+
+        def fallback():
+            log("専用のウインドウが開かなかったため、既定のブラウザで開きます。")
+            webbrowser.open(server.url)
+
+        app_window = AppWindow(server.url, app.engine.root / "browser", closed, clients=app.hub.clients,
+                               busy=app.engine.busy, fallback=fallback, log=window_log)
         if not app_window.open():
             app_window = None
     if app_window:

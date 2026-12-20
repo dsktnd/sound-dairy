@@ -239,6 +239,12 @@ class Engine:
     def check_file(self, path: str) -> AudioInfo:
         return probe(Path(path))
 
+    def busy(self) -> bool:
+        """ライブ記録中か、処理中・処理待ちのファイルがある。"""
+        live = self.live is not None and self.live.state != "stopped"
+        files = (self._file_thread is not None and self._file_thread.is_alive()) or bool(self._file_queue)
+        return live or files
+
     def add_file(self, path: str, name: Optional[str] = None, direction: Optional[str] = None,
                  wait: bool = False, diarize: Optional[bool] = None, speakers: int = 0) -> Optional[dict]:
         """speakers: 話者の人数（0 は自動）。diarize 省略時は設定（diarize_files）に従う。"""
