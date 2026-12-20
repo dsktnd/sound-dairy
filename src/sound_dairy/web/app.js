@@ -655,10 +655,21 @@ $("quit").addEventListener("click", () => guarded(async () => {
   const live = state.liveState === "listening" || state.liveState === "paused";
   if (!confirm(live ? "ライブ記録を保存して終了します。よろしいですか？" : "Local Transcript を終了します。よろしいですか？")) return;
   await api("quit");
+  quitting = true;
   es?.close();
   document.body.replaceChildren(el("main", {}, el("div", { class: "panel" },
-    el("h2", {}, "終了しました"), el("p", {}, "このタブは閉じてかまいません。もう一度使うときは LocalTranscript.bat を起動してください。"))));
+    el("h2", {}, "終了しました"), el("p", {}, "この画面は閉じてかまいません。もう一度使うときは LocalTranscript.bat を起動してください。"))));
+  window.close(); // 専用ウインドウで開いているときはウインドウごと閉じる（普通のタブでは何も起きない）
 }));
+
+// 記録中・処理待ちがあるときに画面を閉じようとしたら確かめる（専用ウインドウでは閉じるとエンジンも終了する）
+let quitting = false;
+window.addEventListener("beforeunload", (e) => {
+  if (quitting) return;
+  const live = state.liveState === "listening" || state.liveState === "paused";
+  const files = [...fileJobs.values()].some((x) => ["waiting", "processing", "held", "uploading"].includes(x.status));
+  if (live || files) { e.preventDefault(); e.returnValue = ""; }
+});
 
 // --- 起動 -------------------------------------------------------------------------
 (async function init() {

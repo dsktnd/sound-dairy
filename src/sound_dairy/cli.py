@@ -141,6 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("web", help="ブラウザで操作する画面を起動する（ポータブル版の起動方法）")
     p.add_argument("--port", type=int, default=8765, help="待ち受ける番号（使用中なら空いている番号を使う）")
     p.add_argument("--no-browser", action="store_true", help="ブラウザを自動で開かない")
+    p.add_argument("--tab", action="store_true",
+                   help="専用ウインドウではなく、普段のブラウザのタブで開く")
     p.add_argument("--demo", action="store_true", help="モデル・音声機器なしで動くデモ")
     return ap
 
@@ -460,7 +462,8 @@ def cmd_web(args) -> int:
 
         kw = demo_factories()
     return run(lambda emit: Engine(load_settings(args), emit=emit, **kw), demo=args.demo, port=args.port,
-               open_browser=not args.no_browser, log=lambda m: print(m, flush=True))
+               open_browser=not args.no_browser, window="tab" if args.tab else "app",
+               log=lambda m: print(m, flush=True))
 
 
 COMMANDS = {

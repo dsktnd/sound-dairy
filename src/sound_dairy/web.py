@@ -42,7 +42,8 @@ DEFAULT_PORT = 8765
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-          "/style.css": ("style.css", "text/css; charset=utf-8")}
+          "/style.css": ("style.css", "text/css; charset=utf-8"),
+          "/icon.svg": ("icon.svg", "image/svg+xml")}
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 
@@ -546,7 +547,9 @@ class WebServer:
 
 
 def run(engine_factory, demo: bool = False, port: int = DEFAULT_PORT, open_browser: bool = True,
-        log=print) -> int:
+        log=print, window: str = "app") -> int:
+    """``window``: "app" は専用ウインドウ（Edge / Chrome のアプリモード、なければ普通のブラウザ）、
+    "tab" は普段のブラウザのタブで開く。"""
     disable_console_quick_edit()  # 黒いウィンドウのクリックで処理が止まらないようにする
     install_warning_hook()
     app = WebApp(engine_factory, demo=demo)
@@ -562,20 +565,41 @@ def run(engine_factory, demo: bool = False, port: int = DEFAULT_PORT, open_brows
     log(f"Local Transcript {__version__} を起動しました" + ("（デモモード）" if demo else ""))
     log(f"データの保存先: {app.engine.root}")
     log("")
-    log("ブラウザで次のアドレスを開いています。開かない場合はコピーして開いてください:")
+    app_window = None
+    if open_browser and window == "app":
+        from .appwindow import AppWindow
+
+        def closed():
+            log("画面のウインドウが閉じられました。")
+            app.quit_requested.set()
+
+        app_window = AppWindow(server.url, app.engine.root / "browser", closed)
+        if not app_window.open():
+            app_window = None
+    if app_window:
+        log("専用のウインドウで画面を開いています。開かない場合は次のアドレスをブラウザで開いてください:")
+    else:
+        log("ブラウザで次のアドレスを開いています。開かない場合はコピーして開いてください:")
     log(f"  {server.url}")
     log("")
-    log("終了するには、画面右上の「終了」を押すか、このウィンドウを閉じてください。")
-    if open_browser:
+    if app_window:
+        log("終了するには、画面のウインドウを閉じるか、右上の「終了」を押してください。")
+    else:
+        log("終了するには、画面右上の「終了」を押すか、このウィンドウを閉じてください。")
+    if open_browser and not app_window:
         webbrowser.open(server.url)
     try:
         while not app.quit_requested.wait(0.5):
             pass
     except KeyboardInterrupt:
         pass
+    if app_window:
+        app_window.ending()
     log("終了しています（記録中なら保存してから終わります）…")
     server.stop()
     app.close()
+    if app_window:
+        app_window.close()
     return 0
 
 
