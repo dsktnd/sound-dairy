@@ -95,3 +95,16 @@ table.models th, table.models td { text-align: left; padding: 6px 8px; border-bo
 .speaker-inputs input { width: 140px; }
 .src.spk-0 { color: #1f6feb; } .src.spk-1 { color: #c2410c; } .src.spk-2 { color: #15803d; }
 .src.spk-3 { color: #7e22ce; } .src.spk-4 { color: #b91c1c; } .src.spk-5 { color: #0e7490; }
+#file-drop.dragging { outline: 2px dashed var(--accent, #1f6feb); outline-offset: -6px; }
+.queue { list-style: none; margin: 0; padding: 0; }
+.queue .job { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; align-items: center;
+  padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.queue .job:first-child { border-top: none; }
+.queue .job .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue .job .state { color: var(--muted); font-size: 13px; }
+.queue .job.processing .state { color: var(--warn); font-weight: 600; }
+.queue .job.done .state { color: var(--ok); }
+.queue .job.failed .state, .queue .job.interrupted .state { color: var(--ng, #b91c1c); }
+.queue .job.removed { opacity: .5; }
+.queue .job .actions { display: flex; gap: 6px; }
+#file-queue-panel h3 { margin: 0 0 6px; font-size: 14px; }

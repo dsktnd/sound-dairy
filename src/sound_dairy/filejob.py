@@ -30,6 +30,7 @@ class FileJob:
         diarizer_factory: Optional[Callable[[], object]] = None,
         num_speakers: int = 0,
         diarize_threshold: float = 0.5,
+        job_id: Optional[str] = None,
     ):
         self.pipeline = pipeline
         self.info = info
@@ -42,6 +43,7 @@ class FileJob:
         self.position = 0.0
         self.result: Optional[dict] = None
         self.diarizer_factory = diarizer_factory
+        self.job_id = job_id
         self.num_speakers = num_speakers
         self.diarize_threshold = diarize_threshold
         self._changes: list = []  # 話者が替わる時刻（ここで発話を区切る）
@@ -146,7 +148,7 @@ class FileJob:
         rec_id = self.pipeline.record.id
         duration = self.info.duration
         self.pipeline.store.update_record(rec_id, status="processing", duration=duration)
-        self.emit({"type": "file_started", "record_id": rec_id, "path": str(self.info.path),
+        self.emit({"type": "file_started", "record_id": rec_id, "job_id": self.job_id, "path": str(self.info.path),
                    "duration": round(duration, 1)})
         last_pct = -1.0
         status, message = "completed", None

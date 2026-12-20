@@ -48,7 +48,7 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' 
 
 # 画面から使えるエンジンのコマンド（音声の送信・終了は画面からは使わない）
 PASS_THROUGH = {
-    "set_direction", "mute", "check_file", "cancel_file", "history", "retranslate", "rerun_summary",
+    "set_direction", "mute", "check_file", "file_queue", "history", "retranslate", "rerun_summary",
     "export", "delete_preview", "delete", "record", "settings_get", "settings_set", "models",
     "models_import", "models_reload", "status", "rename_speakers",
 }
@@ -358,6 +358,12 @@ class WebApp:
             except Exception:
                 Path(path).unlink(missing_ok=True)  # 対応外・破損のファイルは残さない
                 raise
+        if cmd in ("remove_queued", "cancel_file"):
+            removed = _dispatch(e, cmd, m)  # 取り消した受け取りファイルは残さない
+            for path in ([removed] if isinstance(removed, str) else removed or []):
+                if self._is_upload(path):
+                    Path(path).unlink(missing_ok=True)
+            return None
         if cmd == "models_download":
             from .models import is_installed, model_specs
 

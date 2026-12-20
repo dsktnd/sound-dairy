@@ -197,3 +197,36 @@ def test_stalled_input_is_reopened(web, monkeypatch):
     assert len(FakeCapture.opened) == 2 and first.stopped
     assert app.captures["mic"] is FakeCapture.opened[-1]
     request(server, "POST", "/api/cmd", {"cmd": "stop_live"})
+
+
+def test_multiple_uploads_are_queued_and_cleaned(web, tmp_path):
+    app, server, events = web
+    assert cmd(server, "start_live", mode="mic")["ok"]  # ライブ中は待機列に入る
+    ups, jobs = [], []
+    for i in range(3):
+        wav = write_wav(tmp_path / f"f{i}.wav", np.concatenate([silence(1), tone(2), silence(1)]))
+        status, j, _ = request(server, "POST", f"/api/upload?name=f{i}.wav", wav.read_bytes(),
+                               headers={"Content-Type": "application/octet-stream"})
+        up = Path(j["result"]["path"])
+        ups.append(up)
+        r = cmd(server, "add_file", path=str(up), name=f"会議{i}", direction="off-ja")
+        assert r["ok"] and r["result"]["queued"] and r["result"]["position"] == i + 1
+        jobs.append(r["result"]["job_id"])
+    q = cmd(server, "file_queue")["result"]
+    assert [x["job_id"] for x in q] == jobs and all(x["status"] == "waiting" for x in q)
+    assert cmd(server, "remove_queued", job_id=jobs[1])["ok"]
+    assert not ups[1].exists()  # 取り消したファイルの受け取りコピーは消す
+    assert cmd(server, "stop_live")["ok"]
+    store = app.engine.store
+    names = []
+    while len(names) < 2:
+        ev = wait_for(events, lambda e: e["type"] == "record_finished")
+        rec = store.record(ev["record_id"])
+        if rec.kind == "file":
+            names.append(rec.name)
+    assert names == ["会議0", "会議2"]  # 追加した順に処理する
+    deadline = time.monotonic() + 5
+    while (ups[0].exists() or ups[2].exists()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not ups[0].exists() and not ups[2].exists()
+    assert cmd(server, "file_queue")["result"] == []

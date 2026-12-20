@@ -245,7 +245,8 @@ class Engine:
         info = probe(Path(path))  # 対応外・破損はここで理由を返す（元ファイルは変更しない）
         if not 0 <= int(speakers) <= 20:
             raise ValueError("話者の人数は 0（自動）～20 で指定してください")
-        req = {"info": info, "name": name, "direction": direction or self.settings.file_direction,
+        req = {"id": uuid.uuid4().hex[:12], "info": info, "name": name or info.path.stem,
+               "direction": direction or self.settings.file_direction,
                "diarize": self.settings.diarize_files if diarize is None else bool(diarize),
                "speakers": int(speakers)}
         self.check_models([req["direction"]])
@@ -254,10 +255,12 @@ class Engine:
             busy_file = self._file_thread is not None and self._file_thread.is_alive()
             if busy_live or busy_file:
                 self._file_queue.append(req)
-                self.emit({"type": "file_queued", "path": str(info.path),
+                self.emit({"type": "file_queued", "job_id": req["id"], "name": req["name"], "path": str(info.path),
+                           "position": len(self._file_queue),
                            "status": "ライブ終了後に処理" if busy_live else "待機中"})
-                return None
-            return self._run_file(req, wait)
+                return {"job_id": req["id"], "queued": True, "position": len(self._file_queue)}
+            result = self._run_file(req, wait)
+            return result if wait else {"job_id": req["id"], "queued": False, "position": 0}
 
     def _run_file(self, req: dict, wait: bool) -> Optional[dict]:
         info: AudioInfo = req["info"]
@@ -265,7 +268,8 @@ class Engine:
                                source_path=str(info.path.resolve()))
         job = FileJob(self._pipeline(rec, {"file": req["direction"]}), info, self._vad_factory(), self.settings.vad,
                       diarizer_factory=self._diarizer_factory_for(req), num_speakers=req.get("speakers", 0),
-                      diarize_threshold=self.settings.diarize_threshold)
+                      diarize_threshold=self.settings.diarize_threshold, job_id=req.get("id"))
+        job.name = req["name"]
         self.file_job = job
 
         def run():
@@ -301,12 +305,51 @@ class Engine:
                 return
             if self._file_thread and self._file_thread.is_alive() and self.file_job:
                 return
-            if self._file_queue:
-                self._run_file(self._file_queue.pop(0), wait=False)
+            while self._file_queue:
+                req = self._file_queue.pop(0)
+                try:
+                    self._run_file(req, wait=False)
+                    return
+                except Exception as e:  # noqa: BLE001  1 つ失敗しても次のファイルへ進む
+                    self.emit({"type": "file_failed", "job_id": req["id"], "name": req["name"],
+                               "path": str(req["info"].path), "message": str(e)})
 
-    def cancel_file(self) -> None:
+    def cancel_file(self, all: bool = False) -> List[str]:
+        """処理中のファイルをキャンセルする。all なら待機中のファイルも取り消す（取り消したパスを返す）。"""
+        removed = []
+        if all:
+            with self._lock:
+                queued, self._file_queue = self._file_queue, []
+            for req in queued:
+                removed.append(str(req["info"].path))
+                self.emit({"type": "file_removed", "job_id": req["id"], "path": str(req["info"].path)})
         if self.file_job:
             self.file_job.cancel()
+        return removed
+
+    def remove_queued(self, job_id: str) -> str:
+        """待機中のファイルを待機列から外す（処理中のものはキャンセルを使う）。外したファイルのパスを返す。"""
+        with self._lock:
+            for i, req in enumerate(self._file_queue):
+                if req["id"] == job_id:
+                    del self._file_queue[i]
+                    break
+            else:
+                raise KeyError("待機中のファイルが見つかりません（処理が始まったか、終わっています）")
+        self.emit({"type": "file_removed", "job_id": job_id, "path": str(req["info"].path)})
+        return str(req["info"].path)
+
+    def file_queue(self) -> List[dict]:
+        """処理中と待機中のファイル（画面を開き直したとき用）。"""
+        out = []
+        job = self.file_job
+        if job is not None:
+            out.append({"job_id": job.job_id, "name": getattr(job, "name", ""), "record_id": job.pipeline.record.id,
+                        "status": "held" if not job._run_ok.is_set() else "processing",
+                        "percent": round(job.position / job.info.duration * 100, 1) if job.info.duration else 0.0})
+        with self._lock:
+            out += [{"job_id": r["id"], "name": r["name"], "status": "waiting"} for r in self._file_queue]
+        return out
 
     def wait_file(self, timeout: Optional[float] = None) -> None:
         while True:
@@ -550,14 +593,16 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         i = engine.check_file(m["path"])
         return {"duration": i.duration, "codec": i.codec, "container": i.container}
     if cmd == "add_file":
-        engine.add_file(m["path"], m.get("name"), m.get("direction"),
-                        diarize=m.get("diarize"), speakers=int(m.get("speakers") or 0))
-        return None
+        return engine.add_file(m["path"], m.get("name"), m.get("direction"),
+                               diarize=m.get("diarize"), speakers=int(m.get("speakers") or 0))
     if cmd == "rename_speakers":
         return engine.rename_speakers(m["record_id"], m.get("names") or {})
     if cmd == "cancel_file":
-        engine.cancel_file()
-        return None
+        return engine.cancel_file(all=bool(m.get("all")))
+    if cmd == "remove_queued":
+        return engine.remove_queued(m["job_id"])
+    if cmd == "file_queue":
+        return engine.file_queue()
     if cmd == "history":
         return [{"id": r.id, "name": r.name, "kind": r.kind, "created_at": r.created_at,
                  "status": r.status, "folder": r.folder} for r in engine.store.records(m.get("query"))]

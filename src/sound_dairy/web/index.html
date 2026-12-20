@@ -65,10 +65,10 @@
 
   <!-- ファイル -->
   <section id="tab-file" class="tab">
-    <div class="panel controls">
-      <label>録音ファイル <input id="file-input" type="file"
+    <div class="panel controls" id="file-drop">
+      <label>録音ファイル（複数可） <input id="file-input" type="file" multiple
         accept=".wav,.mp3,.m4a,.aac,.flac,.ogg,.opus,.wma,.mp4,.mov,.mkv,.webm,audio/*,video/*"></label>
-      <label>記録名 <input id="file-name" placeholder="空欄ならファイル名"></label>
+      <label>記録名 <input id="file-name" placeholder="空欄ならファイル名（複数のときは各ファイル名）"></label>
       <label>翻訳 <select id="dir-file" class="direction"></select></label>
       <label>話者 <select id="file-speakers">
         <option value="auto">分ける（人数は自動）</option>
@@ -79,8 +79,14 @@
       </select></label>
       <div class="buttons">
         <button id="file-add" class="primary">文字起こしを開始</button>
-        <button id="file-cancel" class="danger" disabled>キャンセル</button>
+        <button id="file-cancel" class="danger" disabled>処理中をキャンセル</button>
+        <button id="file-cancel-all" class="danger" disabled>すべてキャンセル</button>
       </div>
+      <p class="hint wide">ここにファイルをドラッグ＆ドロップしても追加できます。複数のファイルは 1 つずつ順に処理します。</p>
+    </div>
+    <div class="panel" id="file-queue-panel" hidden>
+      <h3>処理するファイル</h3>
+      <ul id="file-queue" class="queue"></ul>
     </div>
     <div class="panel">
       <div class="progress"><div id="file-progress"></div></div>

@@ -244,27 +244,91 @@ function setFileBusy(busy) {
   $("file-add").disabled = false; // 処理中に追加したファイルは待機列に入る
   $("file-cancel").disabled = !busy;
 }
-$("file-add").addEventListener("click", () => guarded(async () => {
-  const f = $("file-input").files[0];
-  if (!f) throw new Error("ファイルを選んでください");
-  $("file-add").disabled = true;
-  try {
-    $("file-status").textContent = `受け取り中: ${f.name}`;
-    const up = await upload(f, (p) => {
-      $("file-progress").style.width = Math.round(p * 100) + "%";
-      $("file-status").textContent = `受け取り中: ${f.name}（${Math.round(p * 100)}%）`;
-    });
-    const sp = $("file-speakers").value;
-    await api("add_file", { path: up.path, name: $("file-name").value.trim() || f.name.replace(/\.[^.]+$/, ""),
-                            direction: $("dir-file").value, diarize: sp !== "off",
-                            speakers: sp === "auto" || sp === "off" ? 0 : Number(sp) });
-    $("file-input").value = "";
-    $("file-name").value = "";
-  } finally {
-    $("file-add").disabled = false;
+// 処理するファイルの一覧（受け取り中 → 待機中 → 処理中 → 完了）
+const JOB_LABELS = { uploading: "受け取り中", waiting: "待機中", processing: "処理中", held: "保留中（ライブ記録中）",
+                     done: "完了", interrupted: "中断", failed: "失敗", removed: "取り消し" };
+const fileJobs = new Map(); // job_id（受け取り中は仮の ID） → { name, status, record_id, detail, row }
+function renderJob(id) {
+  const j = fileJobs.get(id);
+  if (!j) return;
+  const actions = [];
+  if (j.status === "waiting")
+    actions.push(el("button", { class: "small", onclick: () => guarded(() => api("remove_queued", { job_id: id }), "file-msg") }, "取り消し"));
+  if (j.status === "processing" || j.status === "held")
+    actions.push(el("button", { class: "small danger", onclick: () => guarded(() => api("cancel_file"), "file-msg") }, "キャンセル"));
+  if (j.record_id && ["done", "interrupted"].includes(j.status))
+    actions.push(el("button", { class: "small", onclick: () => { showTab("history"); guarded(() => showRecord(j.record_id)); } }, "履歴で見る"),
+                 el("button", { class: "small", onclick: () => api("open_folder", { record_id: j.record_id }).catch((e) => toast(e.message)) }, "フォルダー"));
+  const row = el("li", { class: `job ${j.status}` },
+    el("span", { class: "name" }, j.name),
+    el("span", { class: "state" }, JOB_LABELS[j.status] + (j.detail ? `　${j.detail}` : "")),
+    el("span", { class: "actions" }, ...actions));
+  if (j.row) j.row.replaceWith(row); else $("file-queue").append(row);
+  j.row = row;
+  $("file-queue-panel").hidden = false;
+  const active = [...fileJobs.values()].some((x) => ["waiting", "processing", "held", "uploading"].includes(x.status));
+  $("file-cancel-all").disabled = !active;
+}
+function setJob(id, patch) {
+  const j = fileJobs.get(id) || { name: patch.name || "", status: "waiting" };
+  Object.assign(j, patch);
+  fileJobs.set(id, j);
+  renderJob(id);
+}
+function jobByRecord(recordId) {
+  for (const [id, j] of fileJobs) if (j.record_id === recordId) return id;
+  return null;
+}
+async function addFiles(files) {
+  files = [...files];
+  if (!files.length) throw new Error("ファイルを選んでください");
+  const single = files.length === 1;
+  const baseName = $("file-name").value.trim();
+  const sp = $("file-speakers").value;
+  const opts = { direction: $("dir-file").value, diarize: sp !== "off", speakers: sp === "auto" || sp === "off" ? 0 : Number(sp) };
+  $("file-input").value = "";
+  $("file-name").value = "";
+  // 先に一覧へ並べ、1 つずつ受け取って待機列に入れる（処理は受け取った順）
+  const temps = files.map((f, i) => {
+    const tmp = `up-${Date.now()}-${i}`;
+    setJob(tmp, { name: single && baseName ? baseName : f.name.replace(/\.[^.]+$/, ""), status: "uploading", detail: "" });
+    return tmp;
+  });
+  for (const [i, f] of files.entries()) {
+    const tmp = temps[i];
+    const name = fileJobs.get(tmp).name;
+    try {
+      const up = await upload(f, (p) => setJob(tmp, { detail: `${Math.round(p * 100)}%` }));
+      const r = await api("add_file", { path: up.path, name, ...opts });
+      const j = fileJobs.get(tmp);
+      fileJobs.delete(tmp);
+      const known = fileJobs.get(r.job_id); // 処理の開始の知らせが先に届いていることがある
+      fileJobs.set(r.job_id, { ...j, ...(known || {}), name, status: known ? known.status : (r.queued ? "waiting" : "processing"),
+                               detail: known ? known.detail : "", row: j.row });
+      if (known && known.row) known.row.remove();
+      renderJob(r.job_id);
+    } catch (e) {
+      setJob(tmp, { status: "failed", detail: e.message });
+    }
   }
-}, "file-msg"));
+}
+$("file-add").addEventListener("click", () => guarded(() => addFiles($("file-input").files), "file-msg"));
 $("file-cancel").addEventListener("click", () => guarded(() => api("cancel_file"), "file-msg"));
+$("file-cancel-all").addEventListener("click", () => guarded(async () => {
+  if (!confirm("処理中のファイルをキャンセルし、待機中のファイルもすべて取り消します。よろしいですか？")) return;
+  await api("cancel_file", { all: true });
+}, "file-msg"));
+// ドラッグ＆ドロップ
+const drop = $("file-drop");
+["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("dragging"); }));
+["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("dragging"); }));
+drop.addEventListener("drop", (e) => guarded(() => addFiles(e.dataTransfer.files), "file-msg"));
+// 画面を開き直したとき、処理中・待機中のファイルを一覧に戻す
+async function loadFileQueue() {
+  for (const q of await api("file_queue"))
+    setJob(q.job_id, { name: q.name, status: q.status, record_id: q.record_id || null,
+                       detail: q.status === "processing" ? `${Math.round(q.percent || 0)}%` : "" });
+}
 
 // --- 履歴 -------------------------------------------------------------------------
 const STATUS_LABELS = { running: "記録中", paused: "一時停止", processing: "処理中", completed: "完了",
@@ -488,7 +552,10 @@ function onEvent(ev) {
       if (ev.kind === "input_lost") showMsg("live-msg", `${ev.source === "mic" ? "マイク" : "PC音声"}の入力が途切れました: ${ev.message}`);
       else if (ev.kind !== "command") toast(ev.message);
       break;
-    case "record_finished":
+    case "record_finished": {
+      const jid = jobByRecord(ev.record_id);
+      if (jid) setJob(jid, { status: ev.status === "completed" ? "done" : "interrupted",
+                             detail: `確定 ${ev.utterances} 件` + (ev.status === "completed" ? "" : `・${ev.message || "中断"}`) });
       if (ev.record_id === state.fileRecord) {
         setFileBusy(false);
         $("file-progress").style.width = "100%";
@@ -501,7 +568,9 @@ function onEvent(ev) {
         $("file-status").textContent = "";
       }
       break;
+    }
     case "file_started":
+      if (ev.job_id) setJob(ev.job_id, { status: "processing", record_id: ev.record_id, detail: "" });
       state.fileRecord = ev.record_id;
       fileT.clear();
       showMsg("file-msg", "");
@@ -513,6 +582,11 @@ function onEvent(ev) {
       if (ev.record_id === state.fileRecord) toast(`${ev.count} 人の話者を検出しました。文字起こしを始めます`);
       break;
     case "progress":
+      {
+        const jid = jobByRecord(ev.record_id);
+        const detail = (ev.phase === "diarize" ? "話者を判別中 " : "") + `${Math.round(ev.percent)}%`;
+        if (jid && fileJobs.get(jid).detail !== detail) setJob(jid, { detail });
+      }
       if (ev.record_id === state.fileRecord) {
         $("file-progress").style.width = ev.percent + "%";
         $("file-status").textContent = ev.phase === "diarize"
@@ -520,9 +594,23 @@ function onEvent(ev) {
           : `処理中: ${hms(ev.position)} / ${hms(ev.duration)}（${Math.round(ev.percent)}%）`;
       }
       break;
-    case "file_queued": toast(`待機列に追加しました（${ev.status}）`); break;
-    case "file_held": $("file-status").textContent = "ライブ記録中のため保留しています"; break;
-    case "file_resumed": $("file-status").textContent = "処理を再開しました"; break;
+    case "file_queued":
+      if (ev.status !== "待機中" && fileJobs.has(ev.job_id)) setJob(ev.job_id, { detail: ev.status });
+      break;
+    case "file_removed": if (fileJobs.has(ev.job_id)) setJob(ev.job_id, { status: "removed", detail: "" }); break;
+    case "file_failed": setJob(ev.job_id, { name: ev.name, status: "failed", detail: ev.message }); break;
+    case "file_held": {
+      $("file-status").textContent = "ライブ記録中のため保留しています";
+      const jid = jobByRecord(ev.record_id);
+      if (jid) setJob(jid, { status: "held" });
+      break;
+    }
+    case "file_resumed": {
+      $("file-status").textContent = "処理を再開しました";
+      const jid = jobByRecord(ev.record_id);
+      if (jid) setJob(jid, { status: "processing" });
+      break;
+    }
     case "summary_done": case "summary_failed":
       if (ev.record_id === state.historySelected && $("tab-history").classList.contains("active")) showRecord(ev.record_id);
       break;
@@ -598,4 +686,5 @@ $("quit").addEventListener("click", () => guarded(async () => {
   }
   if (state.info.recovered?.length) toast(`前回異常終了した記録 ${state.info.recovered.length} 件を復旧しました（履歴に「未完了」で表示）`);
   await updateReadiness();
+  loadFileQueue().catch(() => {});
 })();

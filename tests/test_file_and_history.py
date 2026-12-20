@@ -115,7 +115,7 @@ def test_cancel_keeps_confirmed_part(make_engine, tmp_path):
 def test_file_waits_while_live_runs(make_engine, tmp_path):
     e = make_engine()
     e.start_live("mic", ticker=False)
-    assert e.add_file(str(meeting_wav(tmp_path))) is None
+    assert e.add_file(str(meeting_wav(tmp_path)))["queued"] is True
     assert any(ev["type"] == "file_queued" for ev in e.events)
     e.stop_live()
     e.wait_file()
@@ -243,3 +243,65 @@ def test_demo_serve_via_cli(tmp_path):
     finals = [x for x in evs if x["type"] == "final"]
     assert finals and finals[0]["text"].startswith("（デモ）")
     assert any(x["type"] == "ok" and x["id"] == 2 for x in evs)
+
+
+def test_multiple_files_are_processed_in_order(make_engine, tmp_path):
+    """複数のファイルは待機列に入り、1 つずつ順に処理する。待機中のものは取り消せる。"""
+    e = make_engine()
+    e.start_live("mic", ticker=False)  # ライブ中は待機させて、順番と取り消しを確かめる
+    paths = []
+    for i in range(4):
+        d = tmp_path / f"f{i}"
+        d.mkdir()
+        paths.append(meeting_wav(d))
+    jobs = [e.add_file(str(p), name=f"会議{i}") for i, p in enumerate(paths)]
+    assert [j["position"] for j in jobs] == [1, 2, 3, 4] and all(j["queued"] for j in jobs)
+    assert [q["name"] for q in e.file_queue()] == ["会議0", "会議1", "会議2", "会議3"]
+    assert e.remove_queued(jobs[2]["job_id"]) == str(paths[2])
+    with pytest.raises(KeyError):
+        e.remove_queued(jobs[2]["job_id"])
+    e.stop_live()
+    e.wait_file()
+    started = [ev["job_id"] for ev in e.events if ev["type"] == "file_started"]
+    assert started == [jobs[0]["job_id"], jobs[1]["job_id"], jobs[3]["job_id"]]
+    names = [r.name for r in sorted((r for r in e.store.records() if r.kind == "file"), key=lambda r: r.created_at)]
+    assert sorted(names) == ["会議0", "会議1", "会議3"]
+    assert e.file_queue() == []
+
+
+def test_cancel_all_files(make_engine, tmp_path):
+    e = make_engine()
+    e.start_live("mic", ticker=False)
+    for i in range(3):
+        d = tmp_path / f"c{i}"
+        d.mkdir()
+        e.add_file(str(meeting_wav(d)))
+    removed = e.cancel_file(all=True)
+    assert len(removed) == 3 and e.file_queue() == []
+    assert sum(ev["type"] == "file_removed" for ev in e.events) == 3
+    e.stop_live()
+    e.wait_file()
+    assert not [r for r in e.store.records() if r.kind == "file"]
+
+
+def test_failed_file_does_not_stop_the_queue(make_engine, tmp_path):
+    e = make_engine()
+    e.start_live("mic", ticker=False)
+    d1, d2 = tmp_path / "a", tmp_path / "b"
+    d1.mkdir()
+    d2.mkdir()
+    bad, good = meeting_wav(d1), meeting_wav(d2)
+    j1 = e.add_file(str(bad))
+    e.add_file(str(good))
+    real = e._new_record
+
+    def broken(name, kind, extra, source_path=None):
+        if source_path and source_path.endswith(str(bad.relative_to(tmp_path))):
+            raise OSError("書き込めません")
+        return real(name, kind, extra, source_path=source_path)
+
+    e._new_record = broken
+    e.stop_live()
+    e.wait_file()
+    assert any(ev["type"] == "file_failed" and ev["job_id"] == j1["job_id"] for ev in e.events)
+    assert len([r for r in e.store.records() if r.kind == "file"]) == 1
