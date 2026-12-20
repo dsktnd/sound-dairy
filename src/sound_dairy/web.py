@@ -150,7 +150,7 @@ class WebApp:
         self.engine = engine_factory(self.hub.emit)
         self.capture_factory = capture_factory or (DemoCapture if demo else _real_capture)
         self.captures: Dict[str, object] = {}
-        self._cap_lock = threading.RLock()
+        self._live_lock = threading.Lock()
         self._download: Optional[threading.Thread] = None
         self.uploads = self.engine.root / "uploads"
         self.hub.hooks.append(self._after_record)
@@ -178,16 +178,25 @@ class WebApp:
                     pass
             label = SOURCE_LABELS.get(src, src)
             raise RuntimeError(f"{label}の入力機器を開けません: {e}") from e
-        with self._cap_lock:
-            self.captures = opened
-        for src, c in opened.items():
-            c.start()
-            diag.write(f"入力機器を開きました: {src} = {getattr(c, 'name', '')}")
-            self.hub.emit({"type": "device", "source": src, "name": getattr(c, "name", "")})
+        self.captures = opened
+        live = self.engine.live
+        if live.state == "paused":
+            for src in opened:
+                if live.lost[src]:
+                    live.input_restored(src)
+            live.resume()  # start が直ちに渡す先頭の音声・機器エラーも受け取る
+        try:
+            for src, c in opened.items():
+                c.start()
+                diag.write(f"入力機器を開きました: {src} = {getattr(c, 'name', '')}")
+                self.hub.emit({"type": "device", "source": src, "name": getattr(c, "name", "")})
+        except Exception:
+            live.pause()
+            self._close_captures()
+            raise
 
     def _close_captures(self) -> None:
-        with self._cap_lock:
-            caps, self.captures = self.captures, {}
+        caps, self.captures = self.captures, {}
         for c in caps.values():
             try:
                 c.stop()
@@ -213,7 +222,9 @@ class WebApp:
             live = self.engine.live
             if live is None or live.state != "listening":
                 continue
-            with self._cap_lock:
+            with self._live_lock:
+                if live is not self.engine.live or live.state != "listening" or self.quit_requested.is_set():
+                    continue
                 stalled = [(s, c) for s, c in self.captures.items()
                            if time.monotonic() - getattr(c, "last_audio", time.monotonic()) > self.STALL_SEC]
                 for src, cap in stalled:
@@ -226,9 +237,9 @@ class WebApp:
                     try:
                         new = self.capture_factory(src, self._device(src), self._on_audio, self._on_capture_error)
                         self.captures[src] = new
-                        new.start()
                         if live.lost.get(src):
                             live.input_restored(src)
+                        new.start()
                         self.hub.emit({"type": "status", "message": f"{label}の音声が届かなくなったため、入力機器を開き直しました"})
                     except Exception as e:  # noqa: BLE001
                         self.captures.pop(src, None)
@@ -308,16 +319,36 @@ class WebApp:
     # --- 操作 ---
     def info(self) -> dict:
         portable = portable_home()
+        live = self.engine.live
+        active = live and live.state != "stopped"
         return {
             "version": __version__, "demo": self.demo, "home": str(self.engine.root),
             "portable": portable is not None and Path(portable) == Path(self.engine.root),
             "directions": [{"value": d, "label": DIRECTION_LABELS[d]} for d in DIRECTIONS],
             "intervals": list(INTERVAL_PRESETS), "recovered": self.engine.recovered,
-            "live": self.engine.live.state if self.engine.live else "stopped",
-            "live_record": self.engine.live.pipeline.record.id if self.engine.live and self.engine.live.state != "stopped" else None,
+            "pc_available": self.demo or sys.platform != "darwin",
+            "default_mode": "both" if self.demo or sys.platform == "win32" else "mic",
+            "live": live.state if active else "stopped",
+            "live_record": live.pipeline.record.id if active else None,
+            "live_options": {
+                "mode": live.pipeline.record.settings["mode"],
+                "name": live.pipeline.record.name,
+                "muted": dict(live.muted),
+                "directions": dict(live.pipeline.directions),
+                "elapsed": live.clock.now(),
+            } if active else None,
         }
 
     def command(self, cmd: str, m: dict):
+        # ThreadingHTTPServer から到着する開始・停止・再開を機器の開閉まで含めて直列化する。
+        if cmd in ("start_live", "pause", "resume", "stop_live", "mute", "set_direction", "app_info"):
+            with self._live_lock:
+                if self.quit_requested.is_set():
+                    raise RuntimeError("終了処理中です")
+                return self._command(cmd, m)
+        return self._command(cmd, m)
+
+    def _command(self, cmd: str, m: dict):
         if cmd in ("start_live", "pause", "resume", "stop_live", "mute", "set_direction"):
             diag.write(f"操作: {cmd} " + json.dumps({k: v for k, v in m.items() if k not in ("name", "cmd", "id")},
                                                   ensure_ascii=False))
@@ -345,10 +376,13 @@ class WebApp:
             self._close_captures()  # 一時停止中は入力機器を解放する（RT-01）
             return None
         if cmd == "resume":
-            self._open_captures(e.live.sources)
-            e.live.resume()
+            if e.live and e.live.state == "paused":
+                self._close_captures()  # 全入力の切断などによる自動一時停止では機器が残っている
+                self._open_captures(e.live.sources)
             return None
         if cmd == "stop_live":
+            if not e.live or e.live.state == "stopped":
+                raise RuntimeError("ライブ記録は実行されていません")
             self._close_captures()
             return e.stop_live()
         if cmd == "devices":
@@ -401,8 +435,9 @@ class WebApp:
 
     def close(self) -> None:
         self.quit_requested.set()
-        self._close_captures()
-        self.engine.close()
+        with self._live_lock:
+            self._close_captures()
+            self.engine.close()
 
 
 def _static(name: str) -> bytes:

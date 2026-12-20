@@ -1,8 +1,7 @@
 # sound-dairy
 
-「Windows 文字起こし・日英翻訳アプリ 機能・動作仕様書 v0.1」の **処理エンジン（Python 側）** です。
-仕様書 DEV-01 の構成のうち「別プロセスで実行する文字起こし・翻訳・要約・記録」を担当し、
-画面は 2 通りです。
+**Local Transcript** は、マイクや PC 再生音をリアルタイムで文字に起こし、日本語と英語の対訳を表示・保存します。
+音声認識と翻訳は端末内の Python エンジンで行います。画面は 2 通りです。
 
 - **ブラウザ版（`sound-dairy web`）**: 処理エンジンが PC 内だけで待ち受ける小さなサーバーを立て、画面をブラウザに表示します。
   独自の exe を使わないため Windows Defender に誤検出されにくく、ポータブル版はこちらを使います。
@@ -12,6 +11,15 @@
 
 音声や本文を外部に送りません。初回のモデル準備後は、ネット接続なしで動作します（F-05）。
 
+[ライブ字幕の設計と検証結果](LIVE_VERIFICATION.md)
+
+## ライブ字幕を使う
+
+1. ブラウザ版を開き、「ライブ」で入力と翻訳方向を選びます。Windows の英語会議ではマイクを「日 → 英」、PC 音声を「英 → 日」に設定します。両方使うときはヘッドセットを推奨します。macOS はマイク入力のみです。
+2. 「記録を開始」を押します。話が続くと約3秒ごとに暫定文を更新し、文末または既定で約4秒ごとに仮訳を要求します。発話が終わるか約20秒に達すると原文と訳文を確定します。実際の表示には推論時間が加わります。方向の変更は次の発話から有効です。
+3. 「原文と訳文」「原文のみ」「訳文優先」から選びます。訳文優先でも翻訳中・失敗・翻訳オフの行には原文が残ります。文字は3段階で調整できます。「字幕を拡大」で設定欄を隠し、Esc で戻ります。過去の発話を読む間は自動スクロールが止まり、「最新へ」で再開します。
+4. 「一時停止」は入力機器を解放します。「停止」は未処理の発話と訳を待って保存します。保存した対訳は「履歴」から確認できます。サーバーが動作中なら画面を再読み込みしても確定字幕、入力、言語、ミュート状態を復元します。
+
 ## 構成
 
 | モジュール | 役割 | 仕様 |
@@ -20,7 +28,7 @@
 | `asr.py` | faster-whisper（small・CPU INT8）。日英自動判定と「言語要確認」 | DEV-01, TR-01 |
 | `asr_ja.py` | 日本語専用の速いモデル（Haas-ja、sherpa-onnx）。日本語は Haas-ja、英語・判定は Whisper に振り分け | DEV-01 |
 | `bench.py` | 音声認識の速さと文字誤り率の計測（`sound-dairy bench`） | — |
-| `translate.py` | OPUS-MT（CTranslate2 形式）で日↔英 | TR-01, TR-02 |
+| `translate.py` | 日→英は OPUS-MT、英→日は M2M-100（CTranslate2 INT8） | TR-01, TR-02 |
 | `summarize.py` | llama.cpp ＋ Qwen3-4B で区間要約。待ち行列は履歴に保存し、再起動後に再開 | OUT-03 |
 | `store.py` | SQLite の内部履歴。発話 ID で二重登録を防ぐ | OUT-01 |
 | `output.py` | 区間ファイル・全文。一時ファイルに書いてから置き換える | OUT-01, OUT-02 |
@@ -109,6 +117,22 @@ sound-dairy config 'glossary=["藤田","Sound Dairy"]' 'replacements=["ふじた
 
 ## 導入（開発用）
 
+ライブ字幕と双方向翻訳だけを使う場合は、次の3モデルで開始できます。日本語専用モデル、話者分離、要約は任意です。Python 3.12 または 3.13 を使います。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate    # Windows PowerShell は .venv\Scripts\Activate.ps1
+python -m pip install -e ".[live,convert]"
+sound-dairy models --download asr ja-en en-ja
+sound-dairy web --tab
+```
+
+macOS では準備後に `LocalTranscript.command` からも起動できます。マイク権限を求められたら起動元のターミナルに許可します。画面右上の「終了」でサーバーも停止します。モデルと記録の既定の保存先は `~/.local/share/LocalTranscript` です。
+
+英→日は [M2M-100 418M の変換版](https://huggingface.co/mydubber-org/m2m100-418M-ct2-int8)（約460 MB）を使用します。従来の `opus-mt-en-jap` だけを導入済みの場合は引き続き利用できます。「モデル」タブで「M2M-100 を取得」を選ぶか `sound-dairy models --download en-ja` で更新できます。既存のカスタム設定 `mt_en_ja` は優先されます。
+
+### 要約を含むすべての機能を導入する場合
+
 ```bash
 python -m venv .venv && .venv\Scripts\activate      # Windows
 pip install -e ".[live,summary,convert]"
@@ -196,6 +220,16 @@ pip install -e ".[dev]" && pytest
 第 9 章の受入試験のうち、モデルや実機に依存しない部分（T02 無音、T03 2 系統、T06・T07 区切り、
 T01 破損ファイル、T05 翻訳障害、T09 要約失敗・異常終了からの復旧）をここで確認しています。
 
+追加の結合テストを実行するには、プロジェクトの仮想環境で次のコマンドを使います。
+
+```bash
+python -m pip install playwright
+python scripts/check_live_web.py    # Chrome が必要。デモ音声で操作・再読み込み・保存を検査
+python scripts/check_live_models.py ja.wav en.wav    # 各言語1発話の短い音声と導入済みモデルを使用
+```
+
+実モデル試験は2入力に100 msずつ音声を渡し、言語自動判定、翻訳、対訳ファイルを検査します。実行中は原文と訳文を端末に表示します。テスト用の記録は終了時に削除します。訳の意味は表示された対訳を読んで確認してください。
+
 ## 配布物の作成（Windows）
 
 ```powershell
@@ -205,7 +239,7 @@ pwsh -File packaging\build.ps1        # → build\portable\LocalTranscript-Porta
 
 1. 処理エンジンを Python 公式の埋め込み用配布物（PSF の署名付き `python.exe`）に入れて `engine\` を作り、`selftest` と画面アプリとの通信を確認。
    独自の exe（PyInstaller など）を作らないため、Windows Defender に誤検出されにくい
-2. 翻訳モデル（OPUS-MT）を CTranslate2 形式に変換して同梱（変換に torch が必要なため、ビルド時に済ませる）
+2. 日英の OPUS-MT を変換し、英日の M2M-100 とともに CTranslate2 形式で同梱
 3. 画面アプリを .NET ランタイム込みの exe 1 つとして発行
 4. ポータブル版の zip を作成（`portable.txt` と説明書を追加し、展開後のフォルダーで `selftest` を実行して確認）
 5. Inno Setup 6 でインストーラーを作成（管理者権限なしで自分用にインストール可。記録・モデルはアンインストールしても残す）
@@ -228,6 +262,4 @@ GitHub Actions（`.github/workflows/windows-package.yml`）は、試験をすべ
 - **画面アプリ（`app/`）**: 骨組みです。Windows 実機での動作は未確認です（Linux でビルドと ViewModel の試験のみ実施）。
 - **配布物**: `packaging/build.ps1`（または GitHub Actions の `windows-package`）で、処理エンジンの exe 化・画面アプリ・ポータブル版・インストーラーを作ります。詳細は下の「配布物の作成」を参照してください。
 - **発話検出の担当**: 仕様では C# 側の ONNX Runtime で実行する案ですが、ここではエンジン側で実行しています（試験しやすく、C# 側は PCM を送るだけで済むため）。
-- **英→日翻訳モデル**: 仕様にある `opus-mt-en-jap` は聖書コーパスで学習されたモデルで、会議の訳には向かない可能性があります。第 1 段階の評価で `Helsinki-NLP/opus-tatoeba-en-ja` などと比較することを勧めます（設定 `mt_en_ja` で差し替えられます）。
-- **実モデルでの動作・性能**: 開発環境ではモデルを取得できなかったため、実際の whisper・OPUS-MT・Qwen3 は未検証です。性能目標（第 10 章）の測定も未実施です。
-- **ライブ試作（capture.py）**: 実機の音声機器がない環境で書いたため、未検証です。
+- **実モデルの確認範囲**　macOS で日英の合成音声を同時に入力し、Whisper small と OPUS-MT、M2M-100 による認識・翻訳・保存を確認しました。会議の時刻を含む短い例での動作確認です。長時間の会議、雑音下の精度、Windows での実機入力、Qwen3 の要約は別途検証が必要です。

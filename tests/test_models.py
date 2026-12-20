@@ -109,3 +109,38 @@ def test_legacy_opus_weights_become_safetensors(tmp_path):
     assert not (tmp_path / "pytorch_model.bin").exists()
     t = load_file(tmp_path / "model.safetensors")
     assert set(t) == {"model.shared.weight", "lm_head.weight", "final_logits_bias"}
+
+
+def test_direction_specific_model_checks(make_engine, tmp_path):
+    from sound_dairy.translate import LocalTranslator
+    from sound_dairy.engine import _dispatch
+
+    e = make_engine()
+    folder = make_opus(tmp_path / "ja-en")
+    e._translator = LocalTranslator({("ja", "en"): folder, ("en", "ja"): tmp_path / "missing"})
+    live = e.start_live("mic", directions={"mic": "ja-en"})
+    with pytest.raises(RuntimeError, match="missing"):
+        _dispatch(e, "set_direction", {"source": "mic", "direction": "en-ja"})
+    assert live.pipeline.directions["mic"] == "ja-en"
+    e.stop_live()
+    (folder / "target.spm").unlink()
+    with pytest.raises(RuntimeError, match="ja-en"):
+        e.check_models(["ja-en"])
+    e.check_models(["off"])
+
+
+def test_english_model_selection_and_import(tmp_path):
+    from sound_dairy.models import M2M_FILES, M2M_FOLDER, english_translation
+
+    s = Settings(models_dir=str(tmp_path / "user"))
+    assert english_translation(s).kind == "m2m"
+    make_opus(s.models_path() / "opus-mt-en-jap")
+    assert english_translation(s).kind == "opus"
+    src = tmp_path / "usb" / M2M_FOLDER
+    src.mkdir(parents=True)
+    for filename in M2M_FILES:
+        (src / filename).write_bytes(b"x")
+    assert import_from(s, src) == ["en-ja"]
+    assert english_translation(s).kind == "m2m"
+    (s.models_path() / M2M_FOLDER / "sentencepiece.bpe.model").unlink()
+    assert english_translation(s).kind == "opus"

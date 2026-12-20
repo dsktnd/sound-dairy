@@ -103,11 +103,12 @@ class Engine:
         return whisper()
 
     def _default_translator(self):
-        from .translate import OpusMtTranslator
+        from .models import english_translation, model_path
+        from .translate import LocalTranslator
 
         s = self.settings
-        return OpusMtTranslator({("ja", "en"): s.resolve_model(s.mt_ja_en),
-                                 ("en", "ja"): s.resolve_model(s.mt_en_ja)}, threads=s.cpu_threads)
+        return LocalTranslator({("ja", "en"): s.resolve_model(s.mt_ja_en),
+                                ("en", "ja"): model_path(s, english_translation(s))}, threads=s.cpu_threads)
 
     def _default_llm(self):
         s = self.settings
@@ -138,21 +139,25 @@ class Engine:
 
     def check_models(self, directions) -> None:
         """「開始」時の確認。必要なモデルがなければ入力を開く前に止める。"""
+        from .models import m2m_installed, opus_installed
         from .settings import parse_direction
 
+        requests = [parse_direction(d) for d in directions]
         if self._asr_stale:
             self.reset_models()
         asr = self.asr
         if hasattr(asr, "whisper_available"):
-            langs = [parse_direction(d)[0] for d in directions]
+            langs = [lang for lang, _ in requests]
             if any(lang != "ja" for lang in langs) and not asr.whisper_available():
                 if "en" in langs:
                     raise RuntimeError("英語の文字起こしに使うモデル（Whisper）が未導入です。「モデル」で取得してください")
                 self.emit({"type": "status", "message": "Whisper が未導入のため日英の自動判定はできません。"
                            "日本語として文字起こしします（英語も使うなら「モデル」で取得してください）"})
         tr = self.translator
-        if hasattr(tr, "model_dirs") and any(parse_direction(d)[1] for d in directions):
-            missing = [str(p) for p in tr.model_dirs.values() if not (Path(p) / "model.bin").exists()]
+        if hasattr(tr, "model_dirs"):
+            missing = [str(p) for (src, _), p in tr.model_dirs.items()
+                       if any(enabled and lang in (None, src) for lang, enabled in requests)
+                       and not (opus_installed(Path(p)) or m2m_installed(Path(p)))]
             if missing:
                 raise RuntimeError("翻訳モデルがありません（翻訳オフなら不要）。`sound-dairy models --download` "
                                    "で準備してください: " + ", ".join(missing))
@@ -587,6 +592,7 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         engine.live.mute(m["source"], bool(m.get("on", True)))
         return None
     if cmd == "set_direction":
+        engine.check_models([m["direction"]])
         engine.live.set_direction(m["source"], m["direction"])
         return None
     if cmd == "input_lost":

@@ -252,8 +252,8 @@ def cmd_live(args) -> int:
         input("Enter で開始します（開始するまでマイクにはアクセスしません）")
         session = engine.start_live(args.mode, args.name)
 
-        def on_audio(src, data):
-            session.feed(src, data)
+        def on_audio(src, data, arrived=None):
+            session.feed(src, data, arrived=arrived)
 
         def on_error(src, msg):
             session.input_lost(src, msg)
@@ -263,6 +263,8 @@ def cmd_live(args) -> int:
                 dev = args.mic_device or s.mic_device if src == "mic" else args.pc_device or s.pc_device
                 c = CaptureThread(src, dev, on_audio, on_error)
                 captures[src] = c
+                if session.lost[src]:
+                    session.input_restored(src)
                 c.start()
                 print(f"・{'マイク' if src == 'mic' else 'PC音声'}: {c.name}", file=sys.stderr)
 
@@ -282,6 +284,7 @@ def cmd_live(args) -> int:
                     session.pause()
                     close_inputs()  # 一時停止中は入力を解放する
                 else:
+                    close_inputs()
                     session.resume()
                     open_inputs()
             elif cmd in ("m", "c"):
@@ -372,7 +375,11 @@ def cmd_models(args) -> int:
     s = Settings.load()
     specs = model_specs(s)
     if args.download is not None:
+        from .models import m2m_spec
+
         keys = args.download or [m.key for m in specs]
+        if "en-ja" in keys and s.mt_en_ja == "opus-mt-en-jap":
+            specs = [m2m_spec() if m.key == "en-ja" else m for m in specs]
         for m in specs:
             if m.key in keys:
                 download(s, m, log=lambda msg: print(msg, flush=True))

@@ -1,5 +1,8 @@
+import os
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -100,10 +103,18 @@ def test_silero_digital_silence_never_triggers():
     assert chunks == []
 
 
-@pytest.mark.skipif(shutil.which("espeak-ng") is None, reason="espeak-ng が必要")
 def test_silero_detects_synthetic_speech_after_silence(tmp_path):
-    wav = tmp_path / "s.wav"
-    subprocess.run(["espeak-ng", "-w", str(wav), "Hello, this is a test of the meeting notes."], check=True)
+    text = "Hello, this is a test of the meeting notes."
+    if os.getenv("SOUND_DAIRY_TEST_SPEECH"):
+        wav = Path(os.environ["SOUND_DAIRY_TEST_SPEECH"])
+    elif shutil.which("espeak-ng"):
+        wav = tmp_path / "s.wav"
+        subprocess.run(["espeak-ng", "-w", str(wav), text], check=True)
+    elif sys.platform == "darwin" and shutil.which("say"):
+        wav = tmp_path / "s.aiff"
+        subprocess.run(["say", "-v", "Samantha", "-o", str(wav), text], check=True)
+    else:
+        pytest.skip("espeak-ng または macOS の say が必要")
     from faster_whisper.audio import decode_audio
 
     speech = decode_audio(str(wav))

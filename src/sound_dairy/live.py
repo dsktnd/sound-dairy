@@ -20,7 +20,7 @@ import numpy as np
 from .pipeline import RecordPipeline, TranslateJob
 from .settings import SAMPLE_RATE, VadSettings
 from .diag import diag
-from .vad import Chunk, Segmenter
+from .vad import FRAME_SEC, Chunk, Segmenter
 
 MODES = {"mic": ("mic",), "pc": ("pc",), "both": ("mic", "pc")}
 MODE_LABELS = {"mic": "マイクのみ", "pc": "PC再生音のみ", "both": "マイク＋PC再生音"}
@@ -129,6 +129,9 @@ class LiveSession:
         self.segmenters: Dict[str, Segmenter] = {
             s: Segmenter(s, vad_factory(), vad_cfg, self._on_chunk) for s in self.sources
         }
+        for source, seg in self.segmenters.items():
+            seg.direction = pipeline.directions.get(source, "auto")
+        self._last_pc_feed = 0.0
         self._feed_locks = {s: threading.Lock() for s in self.sources}
         self._inflight: Dict[str, Chunk] = {}  # 確定待ちのチャンク
         self._inflight_lock = threading.Lock()
@@ -186,7 +189,9 @@ class LiveSession:
         self.emit({"type": "mute", "source": source, "muted": on})
 
     def set_direction(self, source: str, direction: str) -> None:
-        self.pipeline.set_direction(source, direction)
+        with self._feed_locks[source]:
+            self.pipeline.set_direction(source, direction)
+            self.segmenters[source].direction = direction
         self.emit({"type": "direction", "source": source, "direction": direction})
 
     def input_lost(self, source: str, detail: str = "") -> None:
@@ -217,6 +222,8 @@ class LiveSession:
         st = self._stats[source]
         st["samples"] += len(samples)
         with self._feed_locks[source]:
+            if self.state != "listening" or self.muted[source] or self.lost[source]:
+                return
             seg = self.segmenters[source]
             if t_start is None:
                 # 音声はサンプル数で連続させる（処理が遅れてまとめて届いても発話を分断しない）。
@@ -238,6 +245,8 @@ class LiveSession:
                     t_start = expected
             was = seg.in_speech
             seg.feed(samples, t_start)
+            if source == "pc" and len(samples):
+                self._last_pc_feed = self.clock.now()
             if seg.in_speech and not was:
                 st["speech"] += 1
         if len(samples):
@@ -247,18 +256,24 @@ class LiveSession:
 
     def stop(self, timeout: Optional[float] = None) -> dict:
         """入力を閉じ、認識待ちの音声を処理してから最後の区間まで保存する。"""
-        if self.state == "listening":
+        listening = self.state == "listening"
+        self.state = "stopping"
+        self._stop_ticker.set()
+        if self._ticker and self._ticker.is_alive():
+            self._ticker.join()
+        if listening:
             for s, seg in self.segmenters.items():
                 with self._feed_locks[s]:
                     seg.flush("stop")
             self.clock.pause()
-        self.state = "stopping"
         t_stop = self.clock.now()
-        self._stop_ticker.set()
         self.emit({"type": "state", "state": "停止処理中"})
-        self._asr.join(timeout)
+        if not self._asr.join(timeout) or not self._tr.join(timeout):
+            raise TimeoutError("認識・翻訳が終わっていません。もう一度停止してください")
+        # 自動再試行が完了してから失敗分だけを拾う。成功済みの訳を上書きしない。
         self._retry_failed_translations()
-        self._tr.join(timeout)
+        if not self._tr.join(timeout):
+            raise TimeoutError("翻訳が終わっていません。もう一度停止してください")
         self._asr.stop()
         self._tr.stop()
         info = self.pipeline.finish(t_stop, "completed")
@@ -388,6 +403,17 @@ class LiveSession:
         if self.state not in ("listening", "paused"):
             return
         now = self.clock.now()
+        # ループバックでは再生停止後に無音フレームさえ届かないことがある。
+        # 音声時刻と実際の処理時刻の双方を見て、遅れて届いたブロックを分断しない。
+        if self.state == "listening" and "pc" in self.segmenters:
+            with self._feed_locks["pc"]:
+                seg = self.segmenters["pc"]
+                gap = now - max(seg.now, self._last_pc_feed)
+                if seg.in_speech and gap >= seg.cfg.end_frames * FRAME_SEC + 0.2:
+                    seg.flush("gap")
+                    seg.discard_pending()
+                    self.emit({"type": "level", "source": "pc", "db": -120, "speech": False,
+                               "prob": 0.0, "state": "無音待機"})
         self.pipeline.close_until(now, self.open_start())
         if int(now) != self._last_clock:
             self._last_clock = int(now)

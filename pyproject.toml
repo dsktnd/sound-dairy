@@ -5,14 +5,14 @@ description = "端末内で完結する日英の文字起こし・翻訳・要�
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "faster-whisper>=1.0.0",
+    "faster-whisper>=1.2.1",
     # PyAV 19 で av.open() の引数が変わり faster-whisper の音声デコードが壊れるため固定
     "av>=11,<19",
     "ctranslate2>=4.0",
     "sentencepiece>=0.2",
     "numpy",
     # 日本語専用の速い音声認識（Haas-ja）。sherpa-onnx の Python 拡張（exe は使わない）
-    "sherpa-onnx>=1.12",
+    "sherpa-onnx>=2.0.4",
 ]
 
 [project.optional-dependencies]

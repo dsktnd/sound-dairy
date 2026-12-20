@@ -11,7 +11,8 @@ Local Transcript は、音声・本文を外部に送らず、この PC の中�
 | モデル | 用途 | 配布元 | 利用条件 |
 |---|---|---|---|
 | OPUS-MT ja-en（CTranslate2 形式に変換） | 翻訳 日→英 | Helsinki-NLP/opus-mt-ja-en | CC BY 4.0（表示が必要） |
-| OPUS-MT en-jap（同上） | 翻訳 英→日 | Helsinki-NLP/opus-mt-en-jap | CC BY 4.0（表示が必要） |
+| M2M-100 418M（CTranslate2 INT8） | 翻訳 英→日 | [facebook/m2m100_418M](https://huggingface.co/facebook/m2m100_418M)・[変換版](https://huggingface.co/mydubber-org/m2m100-418M-ct2-int8) | MIT（モデル内 LICENSE を同梱） |
+| OPUS-MT en-jap（従来版） | 翻訳 英→日 | Helsinki-NLP/opus-mt-en-jap | CC BY 4.0（表示が必要） |
 | Haas-ja v1.0（sherpa-onnx 形式・int8） | 文字起こし 日本語 | Third Intelligence（変換・配布: k2-fsa/sherpa-onnx） | Apache License 2.0 |
 | pyannote segmentation 3.0（ONNX） | 話者分離（区切り） | pyannote/segmentation-3.0（変換・配布: k2-fsa/sherpa-onnx） | MIT |
 | 3D-Speaker CAM++ 16k common advanced（ONNX） | 話者分離（声の特徴） | modelscope/3D-Speaker（変換・配布: k2-fsa/sherpa-onnx） | Apache License 2.0 |
