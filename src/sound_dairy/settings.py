@@ -188,7 +188,12 @@ class Settings:
         return float(self.interval_min) * 60.0
 
     def records_path(self) -> Path:
-        return Path(self.records_dir) if self.records_dir else app_root() / "Records"
+        """記録（文字起こしのファイル）の保存先。相対パスはデータフォルダーからの位置
+        （ポータブル版を USB メモリに入れて、ドライブ文字が変わっても同じ場所を指す）。"""
+        if not self.records_dir:
+            return app_root() / "Records"
+        p = Path(os.path.expandvars(os.path.expanduser(self.records_dir.strip())))
+        return p if p.is_absolute() else (app_root() / p)
 
     def models_path(self) -> Path:
         return Path(self.models_dir) if self.models_dir else app_root() / "models"

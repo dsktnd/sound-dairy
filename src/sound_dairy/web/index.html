@@ -120,6 +120,17 @@
       <label>ファイルの翻訳（既定） <select id="set-file-dir" class="direction"></select></label>
       <label>マイク <select id="set-mic-dev"></select></label>
       <label>PC音声（出力機器） <select id="set-pc-dev"></select></label>
+      <div class="wide folder-field">
+        <label for="set-records-dir">記録の保存先（文字起こし・対訳・要約のファイル）</label>
+        <div class="folder-row">
+          <input id="set-records-dir" type="text" spellcheck="false" placeholder="既定（データフォルダーの Records）">
+          <button type="button" id="pick-records">参照…</button>
+          <button type="button" id="open-records">開く</button>
+          <button type="button" id="reset-records">既定に戻す</button>
+        </div>
+        <p class="hint">いまの保存先: <span id="records-path"></span><br>
+          次の記録から、ここに保存します（「保存」を押すと反映）。これまでの記録は元の場所のままで、履歴から開けます。</p>
+      </div>
 
       <h2>認識の精度</h2>
       <label>日本語の文字起こし <select id="set-ja-asr">
@@ -140,7 +151,7 @@
         <span id="settings-msg" class="muted"></span>
       </div>
       <p class="hint">日本語の文字起こしの方式は次の記録から、区切り間隔と翻訳の既定は次の記録から、用語集・置換リストは次の発話から反映します。</p>
-      <p class="hint">データの保存先: <span id="home-path"></span> <button type="button" id="open-home" class="small">開く</button></p>
+      <p class="hint">データフォルダー（履歴・設定・モデル）: <span id="home-path"></span> <button type="button" id="open-home" class="small">開く</button></p>
     </form>
   </section>
 

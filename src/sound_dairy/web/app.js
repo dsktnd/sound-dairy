@@ -445,6 +445,8 @@ async function loadSettings() {
   $("set-halluc").checked = !!s.hallucination_filter;
   $("set-ja-asr").value = s.ja_asr || "haas";
   $("set-halluc-extra").value = (s.hallucination_extra || []).join("\n");
+  $("set-records-dir").value = s.records_dir || "";
+  $("records-path").textContent = s.records_path || "";
   let devices = { mic: [], pc: [] };
   try { devices = await api("devices"); } catch (e) { $("settings-msg").textContent = "入力機器の一覧を取得できません: " + e.message; }
   fillDevices($("set-mic-dev"), devices.mic, s.mic_device);
@@ -464,8 +466,10 @@ $("settings-form").addEventListener("submit", async (ev) => {
       mic_device: $("set-mic-dev").value || null, pc_device: $("set-pc-dev").value || null,
       glossary: lines("set-glossary"), replacements: lines("set-replacements"),
       hallucination_filter: $("set-halluc").checked, hallucination_extra: lines("set-halluc-extra"),
-      ja_asr: $("set-ja-asr").value,
+      ja_asr: $("set-ja-asr").value, records_dir: $("set-records-dir").value.trim(),
     } });
+    $("set-records-dir").value = s.records_dir || "";
+    $("records-path").textContent = s.records_path || "";
     state.settings = s;
     applyDefaults();
     updateReadiness().catch(() => {});
@@ -477,6 +481,23 @@ $("settings-form").addEventListener("submit", async (ev) => {
 });
 $("settings-form").addEventListener("input", () => ($("settings-msg").textContent = ""));
 $("open-home").addEventListener("click", () => api("open_folder").catch((e) => toast(e.message)));
+$("open-records").addEventListener("click", () => api("open_folder", { which: "records" }).catch((e) => toast(e.message)));
+$("pick-records").addEventListener("click", () => guarded(async () => {
+  const cur = $("set-records-dir").value.trim() || state.settings?.records_path || "";
+  let path;
+  try {
+    path = await api("pick_folder", { initial: cur, title: "記録の保存先にするフォルダーを選んでください" });
+  } catch (e) { toast(e.message); $("set-records-dir").focus(); return; }
+  if (!path) return; // キャンセル
+  $("set-records-dir").value = path;
+  $("settings-msg").className = "muted";
+  $("settings-msg").textContent = "「保存」を押すと、次の記録からこのフォルダーに保存します";
+}));
+$("reset-records").addEventListener("click", () => {
+  $("set-records-dir").value = "";
+  $("settings-msg").className = "muted";
+  $("settings-msg").textContent = "「保存」を押すと、既定の保存先に戻します";
+});
 
 function applyDefaults() {
   const s = state.settings;

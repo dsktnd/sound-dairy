@@ -108,3 +108,9 @@ table.models th, table.models td { text-align: left; padding: 6px 8px; border-bo
 .queue .job.removed { opacity: .5; }
 .queue .job .actions { display: flex; gap: 6px; }
 #file-queue-panel h3 { margin: 0 0 6px; font-size: 14px; }
+
+.folder-field { display: flex; flex-direction: column; gap: 4px; }
+.folder-row { display: flex; gap: 6px; align-items: center; }
+.folder-row input { flex: 1; min-width: 0; }
+.folder-field .hint { margin: 2px 0 0; }
+#records-path { word-break: break-all; }

@@ -230,3 +230,18 @@ def test_multiple_uploads_are_queued_and_cleaned(web, tmp_path):
         time.sleep(0.05)
     assert not ups[0].exists() and not ups[2].exists()
     assert cmd(server, "file_queue")["result"] == []
+
+
+def test_records_folder_from_screen(web, tmp_path, monkeypatch):
+    app, server, _ = web
+    new = tmp_path / "議事録"
+    j = cmd(server, "settings_set", values={"records_dir": str(new)})
+    assert j["ok"] and j["result"]["records_path"] == str(new)
+    monkeypatch.setattr(app, "demo", True)  # 実際にはフォルダーを開かない
+    j = cmd(server, "open_folder", which="records")
+    assert j["ok"] and j["result"] == str(new)
+    j = cmd(server, "pick_folder")
+    assert not j["ok"] and "直接入力" in j["error"]
+    (tmp_path / "x.txt").write_text("")
+    j = cmd(server, "settings_set", values={"records_dir": str(tmp_path / "x.txt" / "y")})
+    assert not j["ok"] and "書き込めません" in j["error"]

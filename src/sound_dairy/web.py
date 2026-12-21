@@ -380,8 +380,18 @@ class WebApp:
                 return []
             self._start_download(keys)
             return keys
+        if cmd == "pick_folder":
+            if self.demo:
+                raise RuntimeError("デモモードではフォルダーを選べません。場所を直接入力してください")
+            return pick_folder(m.get("initial") or "", m.get("title") or "フォルダーを選んでください")
         if cmd == "open_folder":
-            folder = Path(e.store.record(m["record_id"]).folder if m.get("record_id") else e.root)
+            if m.get("record_id"):
+                folder = Path(e.store.record(m["record_id"]).folder)
+            elif m.get("which") == "records":
+                folder = e.settings.records_path()
+                folder.mkdir(parents=True, exist_ok=True)
+            else:
+                folder = Path(e.root)
             if not folder.is_dir():
                 raise FileNotFoundError(f"フォルダーがありません: {folder}")
             if not self.demo:
@@ -403,6 +413,65 @@ class WebApp:
         self.quit_requested.set()
         self._close_captures()
         self.engine.close()
+
+
+def pick_folder(initial: str = "", title: str = "フォルダーを選んでください") -> Optional[str]:
+    """Windows のフォルダー選択画面を開き、選んだフォルダーを返す（キャンセルは None）。
+
+    ブラウザからは PC のフォルダーの場所が分からないため、エンジン側で Windows 標準の画面を開く
+    （ほかのプログラムは起動しない）。画面は、いま手前にある画面のウインドウの上に出す。"""
+    if sys.platform != "win32":
+        raise RuntimeError("フォルダーの選択画面は Windows でだけ使えます。場所を直接入力してください")
+    import ctypes
+    from ctypes import wintypes
+
+    BIF_RETURNONLYFSDIRS, BIF_EDITBOX, BIF_NEWDIALOGSTYLE = 0x0001, 0x0010, 0x0040
+    BFFM_INITIALIZED, BFFM_SETSELECTIONW = 1, 0x0467
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_int, wintypes.HWND, wintypes.UINT, wintypes.LPARAM, wintypes.LPARAM)
+
+    class BROWSEINFOW(ctypes.Structure):
+        _fields_ = [("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p),
+                    ("pszDisplayName", wintypes.LPWSTR), ("lpszTitle", wintypes.LPCWSTR),
+                    ("ulFlags", wintypes.UINT), ("lpfn", callback_type), ("lParam", wintypes.LPARAM),
+                    ("iImage", ctypes.c_int)]
+
+    shell32, ole32, user32 = ctypes.windll.shell32, ctypes.windll.ole32, ctypes.windll.user32
+    shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+    shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BROWSEINFOW)]
+    shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
+    shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = wintypes.LPARAM
+
+    start = ctypes.create_unicode_buffer(initial) if initial and Path(initial).is_dir() else None
+
+    def on_event(hwnd, msg, lparam, data):
+        if msg == BFFM_INITIALIZED and start is not None:
+            user32.SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, ctypes.cast(start, ctypes.c_void_p).value)
+        return 0
+
+    callback = callback_type(on_event)
+    display = ctypes.create_unicode_buffer(260)
+    info = BROWSEINFOW(hwndOwner=user32.GetForegroundWindow(), pidlRoot=None, pszDisplayName=display,
+                       lpszTitle=title, ulFlags=BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE,
+                       lpfn=callback, lParam=0, iImage=0)
+    hr = ole32.CoInitializeEx(None, 0x2)  # 選択画面は COM（シングルスレッド）を使う
+    try:
+        pidl = shell32.SHBrowseForFolderW(ctypes.byref(info))
+        if not pidl:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            if not shell32.SHGetPathFromIDListW(pidl, buf) or not buf.value:
+                raise RuntimeError("選んだ場所はフォルダーとして使えません（PC 内やネットワーク上のフォルダーを選んでください）")
+            return buf.value
+        finally:
+            ole32.CoTaskMemFree(pidl)
+    finally:
+        if hr in (0, 1):
+            ole32.CoUninitialize()
 
 
 def _static(name: str) -> bytes:

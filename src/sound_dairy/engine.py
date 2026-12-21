@@ -27,7 +27,7 @@ from .filejob import FileJob
 from .live import MODES, LiveSession
 from .output import RecordWriter, record_folder_name, speaker_label
 from .pipeline import RecordPipeline, TranslateJob, last_section_index
-from .settings import Settings, app_root, other_language
+from .settings import Settings, app_root, bundle_root, other_language, portable_home
 from .store import Store
 from .textfix import TextRules
 from .summarize import LlamaCppLLM, SummaryService
@@ -38,6 +38,33 @@ def offline_mode() -> None:
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+
+
+def check_records_dir(value: str) -> str:
+    """記録の保存先を確かめる。作れない・書き込めない場所は断る。返すのは保存する値
+    （ポータブル版の配布フォルダーの中なら、データフォルダーからの相対パスにする）。"""
+    value = (value or "").strip().strip('"')
+    if not value:
+        return ""
+    probe_settings = Settings(records_dir=value)
+    path = probe_settings.records_path()
+    if not Path(os.path.expandvars(os.path.expanduser(value))).is_absolute() and not bundle_root():
+        raise ValueError("記録の保存先は「C:\\Users\\…」のように、ドライブから始まる場所を指定してください")
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".write-test-{os.getpid()}"
+        probe.write_text("")
+        probe.unlink()
+    except OSError as e:
+        raise ValueError(f"記録の保存先に書き込めません: {path}（{e.strerror or e}）") from None
+    root = bundle_root()
+    if root is not None and portable_home() is not None:
+        try:
+            path.resolve().relative_to(root.resolve())
+            return os.path.relpath(path.resolve(), app_root().resolve())
+        except ValueError:
+            pass
+    return str(path)
 
 
 class Engine:
@@ -482,6 +509,8 @@ class Engine:
         s = copy.deepcopy(self.settings)
         for k, v in values.items():
             s.set_value(k, v)
+        if s.records_dir != self.settings.records_dir:
+            s.records_dir = check_records_dir(s.records_dir)
         s.save(self.root / "settings.json")
         asr_changed = any(getattr(s, k) != getattr(self.settings, k)
                           for k in ("ja_asr", "ja_model", "whisper_model", "whisper_compute_type", "cpu_threads"))
