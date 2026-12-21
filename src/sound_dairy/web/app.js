@@ -658,6 +658,11 @@ function recordedLine(d) {
     });
     line.replaceChildren(el("span", {}, "録音の開始: "), input,
       el("button", { class: "small primary", onclick: () => input.value ? save(input.value) : toast("日時を入力してください") }, "保存"),
+      el("button", { class: "small", onclick: () => guarded(async () => {
+        await api("recorded_from_name", { record_id: d.id });
+        toast("ファイル名から録音日時を決め直し、ファイルを出力し直しました");
+        showRecord(d.id);
+      }) }, "ファイル名から"),
       el("button", { class: "small", onclick: () => save(null) }, "不明にする"),
       el("button", { class: "small", onclick: show }, "やめる"));
     input.focus();

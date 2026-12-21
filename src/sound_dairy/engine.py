@@ -510,6 +510,24 @@ class Engine:
         self.writer.rewrite_all(rec.id)
         return self.record_detail(rec.id)
 
+    def recorded_from_name(self, record_id: str) -> dict:
+        """処理済みの記録の録音日時を、元のファイル名から決め直す（以前の版で処理した記録など）。"""
+        from .recdate import from_filename
+
+        rec = self.store.record(record_id)
+        if rec.kind != "file":
+            raise ValueError("ファイルの記録だけ決め直せます")
+        src = Path(rec.source_path or "")
+        dt = from_filename(src.name, upload=src.parent.name == "uploads") if src.name else None
+        if dt is None:
+            raise ValueError(f"ファイル名（{src.name or '不明'}）から日時が分かりません。「日時を直す」で入力してください")
+        self.set_recorded_at(rec.id, dt.isoformat(timespec="seconds"))
+        rec = self.store.record(rec.id)
+        settings = dict(rec.settings)
+        settings["recorded"] = {**settings["recorded"], "source": "filename", "label": "ファイル名"}
+        self.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
+        return self.record_detail(rec.id)
+
     def recorded_span(self, rec) -> dict:
         """記録の開始・終了の日時と、その出どころ（カレンダー・履歴の表示用）。"""
         length = rec.duration if rec.duration else rec.position
@@ -734,6 +752,8 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         if m.get("start"):
             return engine.calendar_range(m["start"], m["end"])
         return engine.calendar(m["year"], m["month"])
+    if cmd == "recorded_from_name":
+        return engine.recorded_from_name(m["record_id"])
     if cmd == "set_recorded_at":
         return engine.set_recorded_at(m["record_id"], m.get("start"))
     if cmd == "retranslate":

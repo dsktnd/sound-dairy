@@ -14,6 +14,7 @@ NOW = datetime(2026, 12, 21, 12, 0, 0)
 
 
 @pytest.mark.parametrize("name,expected", [
+    ("TX02_MIC016_20261221_080125_orig.wav", datetime(2026, 12, 21, 8, 1, 25)),
     ("20241215_143000.m4a", datetime(2024, 12, 15, 14, 30, 0)),
     ("2024-12-15 14.30.05.mp3", datetime(2024, 12, 15, 14, 30, 5)),
     ("会議_2024-12-15_1430.wav", datetime(2024, 12, 15, 14, 30, 0)),
@@ -50,15 +51,16 @@ def test_metadata_times():
     assert from_metadata({"date": "2024", "creation_time": "2024-12-15 14:30:00"}, NOW) == datetime(2024, 12, 15, 14, 30)
 
 
-def test_priority_metadata_then_name_then_mtime(tmp_path):
-    p = write_wav(tmp_path / "20241215_143000.wav", np.concatenate([tone(2), silence(1)]))
+def test_priority_name_then_metadata_then_mtime(tmp_path):
+    # 録音機の名前（開始時刻）を、ファイル内の記録（BWF など）より優先する
+    p = write_wav(tmp_path / "TX02_MIC016_20261221_080125_orig.wav", np.concatenate([tone(2), silence(1)]))
     end = datetime(2024, 12, 20, 9, 0, 3).timestamp()
     os.utime(p, (end, end))
-    rt = recording_time(p, 3.0, meta={"creation_time": "2024-12-01 08:00:00"}, now=NOW)
+    rt = recording_time(p, 3.0, meta={"creation_time": "2026-12-21 17:01:28"}, now=NOW)
+    assert (rt.start, rt.source) == (datetime(2026, 12, 21, 8, 1, 25), "filename")
+    q = p.rename(tmp_path / "voice.wav")
+    rt = recording_time(q, 3.0, meta={"creation_time": "2024-12-01 08:00:00"}, now=NOW)
     assert (rt.start, rt.source) == (datetime(2024, 12, 1, 8, 0), "metadata")
-    rt = recording_time(p, 3.0, meta={}, now=NOW)
-    assert (rt.start, rt.source) == (datetime(2024, 12, 15, 14, 30), "filename")
-    q = p.rename(tmp_path / "meeting.wav")
     rt = recording_time(q, 3.0, meta={}, now=NOW)
     assert (rt.start, rt.source, rt.estimated) == (datetime(2024, 12, 20, 9, 0), "mtime", True)
 
@@ -135,3 +137,17 @@ def test_week_range(make_engine, tmp_path):
     assert ids(e.calendar_range("2024-12-22", "2024-12-29")) == []
     with pytest.raises(ValueError):
         e.calendar_range("2024-12-22", "2024-12-01")
+
+
+def test_redetect_from_file_name(make_engine, tmp_path):
+    e = make_engine()
+    p = _file(tmp_path, "TX02_MIC016_20241221_080125_orig.wav", datetime(2024, 12, 25, 10, 0))
+    r = e.add_file(str(p), wait=True)
+    e.set_recorded_at(r["record_id"], "2024-12-01T09:00")  # 違う日時にしてから
+    d = e.recorded_from_name(r["record_id"])
+    assert d["recorded"]["start"] == "2024-12-21T08:01:25" and d["recorded"]["source"] == "filename"
+    assert d["recorded"]["estimated"] is False and d["utterances"][0]["time"] == "08:01:25"
+    q = _file(tmp_path, "meeting.wav", datetime(2024, 12, 25, 10, 0))
+    r2 = e.add_file(str(q), wait=True)
+    with pytest.raises(ValueError, match="ファイル名"):
+        e.recorded_from_name(r2["record_id"])

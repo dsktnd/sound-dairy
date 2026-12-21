@@ -1,8 +1,9 @@
 """録音ファイルが「いつ録音されたか」を調べる。
 
 次の順に探し、最初に見つかったものを録音の開始日時とする。
-1. ファイル内の記録（M4A の作成日時、iPhone のボイスメモの録音日時、WAV の BWF 情報など）
-2. ファイル名の日時（「20241215_143000.m4a」「2024-12-15 14.30.00.mp3」「241215_1430.mp3」など）
+1. ファイル名の日時（「TX02_MIC016_20261221_080125_orig.wav」「20241215_143000.m4a」
+   「2024-12-15 14.30.00.mp3」「241215_1430.mp3」など）。録音機が付ける名前は録音の開始時刻なので最優先
+2. ファイル内の記録（M4A の作成日時、iPhone のボイスメモの録音日時、WAV の BWF 情報など）
 3. ファイルの更新日時（録音を終えた時刻とみなし、録音の長さだけ戻す。推定）
 どれも誤ることがあるので、履歴の画面で直せるようにしている。
 """
@@ -124,12 +125,12 @@ def recording_time(path: Path, duration: float, name: Optional[str] = None,
                    meta: Optional[dict] = None, now: Optional[datetime] = None) -> Optional[RecordingTime]:
     """録音の開始日時。``name`` は元のファイル名（受け取ったファイルは名前が変わるため）。"""
     path = Path(path)
-    dt = from_metadata(read_metadata(path) if meta is None else meta, now)
-    if dt:
-        return RecordingTime(dt, "metadata")
     dt = from_filename(name or path.name, now, upload=name is None and path.parent.name == "uploads")
     if dt:
         return RecordingTime(dt, "filename")
+    dt = from_metadata(read_metadata(path) if meta is None else meta, now)
+    if dt:
+        return RecordingTime(dt, "metadata")
     try:
         end = datetime.fromtimestamp(os.stat(path).st_mtime).replace(microsecond=0)
     except OSError:
