@@ -537,12 +537,20 @@ class Engine:
         """その月に録音した（ライブで記録した）記録。録音日時の古い順。"""
         first = datetime(int(year), int(month), 1)
         nxt = datetime(first.year + (first.month == 12), first.month % 12 + 1, 1)
+        return self.calendar_range(first, nxt)
+
+    def calendar_range(self, first, nxt) -> List[dict]:
+        """[first, nxt) に録音していた記録（週表示など）。日付は「2024-12-15」の文字列でもよい。"""
+        first = datetime.fromisoformat(str(first)) if not isinstance(first, datetime) else first
+        nxt = datetime.fromisoformat(str(nxt)) if not isinstance(nxt, datetime) else nxt
+        if nxt <= first or (nxt - first).days > 62:
+            raise ValueError("期間は 62 日以内で指定してください")
         items = []
         for rec in self.store.records(limit=1_000_000):
             item = self.history_item(rec)
             start = datetime.fromisoformat(item["recorded"]["start"])
             end = datetime.fromisoformat(item["recorded"]["end"])
-            if start < nxt and end >= first:
+            if start < nxt and (end > first or start >= first):
                 items.append(item)
         return sorted(items, key=lambda x: x["recorded"]["start"])
 
@@ -723,6 +731,8 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
     if cmd == "history":
         return [engine.history_item(r) for r in engine.store.records(m.get("query"))]
     if cmd == "calendar":
+        if m.get("start"):
+            return engine.calendar_range(m["start"], m["end"])
         return engine.calendar(m["year"], m["month"])
     if cmd == "set_recorded_at":
         return engine.set_recorded_at(m["record_id"], m.get("start"))

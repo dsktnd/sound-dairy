@@ -464,18 +464,66 @@ function setHistoryView(v, load = true) {
 setHistoryView(state.historyView, false);
 $("view-list").addEventListener("click", () => setHistoryView("list"));
 $("view-cal").addEventListener("click", () => setHistoryView("cal"));
-const shiftMonth = (n) => { const m = state.calMonth; state.calMonth = new Date(m.getFullYear(), m.getMonth() + n, 1); guarded(loadCalendar); };
-$("cal-prev").addEventListener("click", () => shiftMonth(-1));
-$("cal-next").addEventListener("click", () => shiftMonth(1));
-$("cal-today").addEventListener("click", () => { const n = new Date(); state.calMonth = new Date(n.getFullYear(), n.getMonth(), 1); guarded(loadCalendar); });
+// 月表示・週表示（週は日曜はじまり）
+state.calMode = localStorage.getItem("calMode") === "week" ? "week" : "month";
+state.calWeek = null; // Date（その週の日曜日）
+const sundayOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate() - d.getDay());
+const addDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+function setCalMode(mode) {
+  state.calMode = mode;
+  localStorage.setItem("calMode", mode);
+  for (const [id, m] of [["cal-month", "month"], ["cal-week", "week"]]) {
+    $(id).classList.toggle("active", mode === m);
+    $(id).setAttribute("aria-pressed", String(mode === m));
+  }
+  $("cal-today").textContent = mode === "week" ? "今週" : "今月";
+  $("cal-grid").hidden = mode !== "month";
+  $("cal-weekview").hidden = mode !== "week";
+}
+setCalMode(state.calMode);
+$("cal-month").addEventListener("click", () => {
+  if (state.calWeek) { const mid = addDays(state.calWeek, 3); state.calMonth = new Date(mid.getFullYear(), mid.getMonth(), 1); }
+  setCalMode("month"); guarded(loadCalendar);
+});
+$("cal-week").addEventListener("click", () => {
+  if (state.calMonth) { // 表示中の月に今日があれば今週、なければその月の最初の記録の週（なければ 1 日の週）
+    const now = new Date(), m = state.calMonth;
+    const sameMonth = now.getFullYear() === m.getFullYear() && now.getMonth() === m.getMonth();
+    const first = state.calItems?.[0]?.recorded?.start;
+    state.calWeek = sundayOf(sameMonth ? now : first && first.slice(0, 7) === ymd(m).slice(0, 7) ? new Date(first) : m);
+  }
+  setCalMode("week"); guarded(loadCalendar);
+});
+const shiftCal = (n) => {
+  if (state.calMode === "week") state.calWeek = addDays(state.calWeek, 7 * n);
+  else { const m = state.calMonth; state.calMonth = new Date(m.getFullYear(), m.getMonth() + n, 1); }
+  guarded(loadCalendar);
+};
+$("cal-prev").addEventListener("click", () => shiftCal(-1));
+$("cal-next").addEventListener("click", () => shiftCal(1));
+$("cal-today").addEventListener("click", () => {
+  const n = new Date();
+  state.calMonth = new Date(n.getFullYear(), n.getMonth(), 1);
+  state.calWeek = sundayOf(n);
+  guarded(loadCalendar);
+});
+function chipClick(r) {
+  return () => guarded(async () => {
+    await showRecord(r.id);
+    $("history-detail").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+}
 async function loadCalendar() {
-  if (!state.calMonth) { // 初めては、いちばん新しい記録の月（なければ今月）
+  if (!state.calMonth || !state.calWeek) { // 初めては、いちばん新しい記録の月・週（なければ今日）
     const latest = (state.historyList || []).map((r) => r.recorded?.start).filter(Boolean).sort().pop();
     const base = latest ? new Date(latest) : new Date();
-    state.calMonth = new Date(base.getFullYear(), base.getMonth(), 1);
+    state.calMonth ||= new Date(base.getFullYear(), base.getMonth(), 1);
+    state.calWeek ||= sundayOf(base);
   }
+  if (state.calMode === "week") return loadWeek();
   const m = state.calMonth;
   const items = await api("calendar", { year: m.getFullYear(), month: m.getMonth() + 1 });
+  state.calItems = items;
   $("cal-title").textContent = `${m.getFullYear()}年${m.getMonth() + 1}月`;
   const byDay = new Map();
   for (const r of items) {
@@ -498,14 +546,95 @@ async function loadCalendar() {
         type: "button",
         class: `chip ${r.kind}${r.recorded.estimated ? " estimated" : ""}${r.id === state.historySelected ? " active" : ""}`,
         title: `${r.name}\n${recordedText(r.recorded, true)}`,
-        onclick: () => guarded(async () => {
-          await showRecord(r.id);
-          $("history-detail").scrollIntoView({ behavior: "smooth", block: "start" });
-        }),
+        onclick: chipClick(r),
       }, el("span", { class: "t" }, (r.recorded.estimated ? "≈" : "") + hm(r.recorded.start)), " ", r.name))));
   }
   $("cal-grid").replaceChildren(...cells);
   if (!items.length) $("cal-grid").append(el("p", { class: "muted cal-empty" }, "この月の記録はありません"));
+}
+
+// --- 週表示: 時刻の目盛りに、録音していた時間帯を帯で表示 ---
+const HOUR_PX = 44;
+// 位置は style 属性ではなく CSSOM で指定する（画面の安全設定でインラインの style 属性は使えない）
+const styled = (node, css) => { Object.assign(node.style, css); return node; };
+const MIN_BLOCK_PX = 22;
+async function loadWeek() {
+  const w0 = state.calWeek, w1 = addDays(w0, 7);
+  const items = await api("calendar", { start: ymd(w0), end: ymd(w1) });
+  state.calItems = items;
+  const last = addDays(w0, 6);
+  $("cal-title").textContent = w0.getFullYear() !== last.getFullYear()
+    ? `${w0.getFullYear()}年${w0.getMonth() + 1}月${w0.getDate()}日～${last.getFullYear()}年${last.getMonth() + 1}月${last.getDate()}日`
+    : `${w0.getFullYear()}年${w0.getMonth() + 1}月${w0.getDate()}日～${w0.getMonth() !== last.getMonth() ? `${last.getMonth() + 1}月` : ""}${last.getDate()}日`;
+  const today = ymd(new Date());
+  const DOW = ["日", "月", "火", "水", "木", "金", "土"];
+  // 日ごとの帯（日付をまたぐ記録は日ごとに分ける）
+  const days = Array.from({ length: 7 }, () => []);
+  for (const r of items) {
+    const s = new Date(r.recorded.start), e = new Date(r.recorded.end);
+    for (let i = 0; i < 7; i++) {
+      const d0 = addDays(w0, i), d1 = addDays(w0, i + 1);
+      const a = s > d0 ? s : d0, b = e < d1 ? e : d1;
+      if (a < d1 && (b > a || (s >= d0 && s < d1))) {
+        days[i].push({ r, top: (a - d0) / 60000, mins: Math.max(0, (b - a) / 60000), cont: s < d0 });
+      }
+    }
+  }
+  $("week-head").replaceChildren(el("div", {}), ...days.map((_, i) => {
+    const d = addDays(w0, i);
+    return el("div", { class: `wd w${i}${ymd(d) === today ? " today" : ""}` },
+      el("span", { class: "dow" }, DOW[i]), el("span", { class: "date" }, String(d.getDate())));
+  }));
+  const hours = el("div", { class: "hours" }, ...Array.from({ length: 24 }, (_, h) =>
+    styled(el("div", { class: "hour" }, h ? `${h}:00` : ""), { top: `${h * HOUR_PX}px` })));
+  const cols = days.map((list, i) => {
+    const col = el("div", { class: `day-col w${i}${ymd(addDays(w0, i)) === today ? " today" : ""}` });
+    layoutOverlaps(list);
+    for (const b of list) {
+      const h = Math.max(MIN_BLOCK_PX, b.mins / 60 * HOUR_PX);
+      const r = b.r;
+      const timeText = (r.recorded.estimated ? "≈" : "") + (b.cont ? "0:00" : hm(r.recorded.start)) +
+        (b.mins >= 1 ? `～${hm(r.recorded.end)}` : "");
+      col.append(styled(el("button", {
+        type: "button",
+        class: `block ${r.kind}${r.recorded.estimated ? " estimated" : ""}${r.id === state.historySelected ? " active" : ""}${h < 40 ? " short" : ""}${b.cols > 1 ? " narrow" : ""}`,
+        title: `${r.name}\n${recordedText(r.recorded, true)}`,
+        onclick: chipClick(r),
+      }, el("span", { class: "t" }, timeText), el("span", { class: "n" }, r.name)), {
+        top: `${b.top / 60 * HOUR_PX}px`, height: `${h}px`,
+        left: `calc(${b.col / b.cols * 100}% + 2px)`, width: `calc(${100 / b.cols}% - 4px)`,
+      }));
+    }
+    if (ymd(addDays(w0, i)) === today) { // いまの時刻の線
+      const n = new Date();
+      col.append(styled(el("div", { class: "now" }), { top: `${(n.getHours() * 60 + n.getMinutes()) / 60 * HOUR_PX}px` }));
+    }
+    return col;
+  });
+  $("week-body").style.height = `${24 * HOUR_PX}px`;
+  $("week-body").replaceChildren(hours, ...cols);
+  $("week-empty").hidden = items.length > 0;
+  // 朝 6 時以降で最初の記録（なければ 8 時）が見えるように。深夜の記録は上へスクロールすると見える
+  const daytime = days.flat().map((b) => b.top).filter((t) => t >= 6 * 60);
+  const firstTop = Math.min(...daytime, 8 * 60);
+  $("week-scroll").scrollTop = Math.max(0, firstTop / 60 * HOUR_PX - HOUR_PX / 2);
+}
+// 重なる帯を横に並べる（重なりのまとまりごとに列を割り当てる）
+function layoutOverlaps(list) {
+  list.sort((a, b) => a.top - b.top);
+  const endOf = (b) => b.top + Math.max(b.mins, MIN_BLOCK_PX / HOUR_PX * 60);
+  let group = [], groupEnd = -1;
+  const flush = () => { const n = Math.max(1, ...group.map((b) => b.col + 1)); for (const b of group) b.cols = n; group = []; };
+  for (const b of list) {
+    if (b.top >= groupEnd && group.length) flush();
+    const used = new Set(group.filter((g) => endOf(g) > b.top).map((g) => g.col));
+    let c = 0;
+    while (used.has(c)) c++;
+    b.col = c;
+    group.push(b);
+    groupEnd = Math.max(groupEnd, endOf(b));
+  }
+  if (group.length) flush();
 }
 
 // 録音日時（ファイルの記録は直せる）

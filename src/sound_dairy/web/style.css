@@ -244,3 +244,43 @@ body.focus .live-bar { padding: 10px 0; }
 .cal-empty { position: absolute; left: 0; right: 0; top: 45%; text-align: center; pointer-events: none; }
 .recorded { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 6px; font-size: 14px; }
 .recorded input { padding: 4px 6px; }
+
+/* 月・週の切り替え */
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; padding: 4px 12px; background: var(--panel); font-size: 13px; }
+.seg button.active { background: var(--accent); color: var(--accent-text); }
+
+/* 週表示（タイムライン） */
+.week { border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.week-head, .week-body { display: grid; grid-template-columns: 52px repeat(7, minmax(0, 1fr)); }
+.week-head { border-bottom: 1px solid var(--line); background: var(--panel); }
+.week-head .wd { text-align: center; padding: 6px 0; font-size: 12px; color: var(--muted); border-left: 1px solid var(--line); }
+.week-head .wd .date { display: block; font-size: 18px; color: var(--text); line-height: 1.3; }
+.week-head .wd.w0 .date { color: var(--danger); }
+.week-head .wd.w6 .date { color: var(--accent); }
+.week-head .wd.today .date { background: var(--accent); color: var(--accent-text); border-radius: 50%; width: 1.7em; height: 1.7em;
+                             line-height: 1.7em; margin: 0 auto; }
+.week-scroll { height: min(620px, calc(100vh - 300px)); min-height: 320px; overflow-y: auto; position: relative; }
+.week-body { position: relative; }
+.week-body .hours { position: relative; }
+.week-body .hour { position: absolute; right: 6px; transform: translateY(-50%); font-size: 11px; color: var(--muted);
+                   font-variant-numeric: tabular-nums; }
+.day-col { position: relative; border-left: 1px solid var(--line);
+           background: repeating-linear-gradient(to bottom, var(--line) 0 1px, transparent 1px 44px); }
+.day-col.w0, .day-col.w6 { background-color: color-mix(in srgb, var(--bg) 60%, transparent); }
+.day-col.today { background-color: color-mix(in srgb, var(--accent) 5%, transparent); }
+.day-col .now { position: absolute; left: 0; right: 0; border-top: 2px solid var(--danger); z-index: 2; pointer-events: none; }
+.day-col .now::before { content: ""; position: absolute; left: -5px; top: -6px; width: 10px; height: 10px; border-radius: 50%; background: var(--danger); }
+.block { position: absolute; overflow: hidden; text-align: left; padding: 2px 6px; font-size: 12px; line-height: 1.3;
+         border-radius: 5px; border: 1px solid transparent; border-left: 3px solid var(--file); color: var(--text);
+         background: color-mix(in srgb, var(--file) 20%, var(--panel)); display: flex; flex-direction: column; z-index: 1; }
+.block.live { border-left-color: var(--mic); background: color-mix(in srgb, var(--mic) 18%, var(--panel)); }
+.block.estimated { border-style: dashed; }
+.block.active { outline: 2px solid var(--accent); z-index: 3; }
+.block:hover { z-index: 3; box-shadow: 0 2px 8px #0002; }
+.block .t { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.block .n { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.block.short { flex-direction: row; gap: 4px; align-items: center; }
+.block.short .t { flex-shrink: 0; }
+.block.short.narrow .t { display: none; }  /* 重なって幅が狭い短い帯は名前だけ（時刻はマウスを載せると出る） */
+#week-empty { text-align: center; margin: 8px 0; }

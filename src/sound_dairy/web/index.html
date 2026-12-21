@@ -138,17 +138,26 @@
           <h2 id="cal-title"></h2>
           <button type="button" id="cal-next" aria-label="次の月">›</button>
           <button type="button" id="cal-today" class="small">今月</button>
+          <span class="seg" role="group" aria-label="表示の単位">
+            <button type="button" id="cal-month" class="active" aria-pressed="true">月</button>
+            <button type="button" id="cal-week" aria-pressed="false">週</button>
+          </span>
           <span class="cal-legend"><span class="chip live">ライブ</span><span class="chip file">ファイル</span>
             <span class="chip file estimated">≈ 推定・不明</span></span>
         </div>
         <div class="cal-grid" id="cal-grid"></div>
+        <div class="week" id="cal-weekview" hidden>
+          <div class="week-head" id="week-head"></div>
+          <div class="week-scroll" id="week-scroll"><div class="week-body" id="week-body"></div></div>
+          <p class="hint" id="week-empty" hidden>この週の記録はありません</p>
+        </div>
       </div>
       <div class="panel list-pane">
         <input id="history-q" type="search" placeholder="記録名・本文で検索">
         <ul id="history-list" class="list"></ul>
       </div>
       <div class="panel detail-pane" id="history-detail">
-        <p class="muted">左の一覧から記録を選んでください。</p>
+        <p class="muted">一覧またはカレンダーから記録を選んでください。</p>
       </div>
     </div>
   </section>

@@ -123,3 +123,15 @@ def test_live_record_cannot_be_redated(make_engine):
                                 "label": "ライブで記録", "estimated": False}
     with pytest.raises(ValueError, match="ライブ"):
         e.set_recorded_at(rec.id, "2024-12-01T09:00")
+
+
+def test_week_range(make_engine, tmp_path):
+    e = make_engine()
+    a = e.add_file(str(_file(tmp_path, "20241214_235958.wav", datetime(2024, 12, 20))), wait=True)  # 土→日をまたぐ
+    b = e.add_file(str(_file(tmp_path, "20241218_100000.wav", datetime(2024, 12, 20))), wait=True)
+    ids = lambda xs: [x["id"] for x in xs]  # noqa: E731
+    assert ids(e.calendar_range("2024-12-15", "2024-12-22")) == [a["record_id"], b["record_id"]]
+    assert ids(e.calendar_range("2024-12-08", "2024-12-15")) == [a["record_id"]]
+    assert ids(e.calendar_range("2024-12-22", "2024-12-29")) == []
+    with pytest.raises(ValueError):
+        e.calendar_range("2024-12-22", "2024-12-01")
