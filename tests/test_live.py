@@ -289,3 +289,60 @@ def test_short_audio_loss_during_speech_is_filled(make_engine):
     s._asr.join(5)
     info = e.stop_live()
     assert len(e.store.utterances(info["record_id"])) == 1
+
+
+def test_language_change_applies_after_current_speech(make_engine):
+    e = make_engine()
+    d = Driver(e, mode="mic", directions={"mic": "ja-en"})
+    d.play(1, mic=tone(1))
+    d.s.set_direction("mic", "en-ja")
+    d.play(2)
+    d.play(1, mic=tone(1, EN_AMP))
+    d.play(2)
+    rows = e.store.utterances(e.stop_live()["record_id"])
+    assert [row["direction"] for row in rows] == ["ja-en", "en-ja"]
+    assert [row["tr_text"][:4] for row in rows] == ["<en>", "<ja>"]
+
+
+def test_pc_playback_ends_without_silence_blocks(make_engine):
+    e = make_engine()
+    d = Driver(e, mode="pc", directions={"pc": "en-ja"})
+    d.play(2, pc=tone(2, EN_AMP))
+    d.mono.t += 0.6
+    d.s.tick()
+    assert d.s.segmenters["pc"].in_speech
+    d.mono.t += 0.6
+    d.s.tick()
+    d.settle()
+    assert not d.s.segmenters["pc"].in_speech
+    assert any(ev["type"] == "translation" and not ev["provisional"] for ev in e.events)
+    assert e.stop_live()["utterances"] == 1
+
+
+def test_stop_drains_retry_before_final_sweep(make_engine, monkeypatch):
+    import threading
+
+    e = make_engine()
+    d = Driver(e, mode="mic", directions={"mic": "ja-en"})
+    retrying, release = threading.Event(), threading.Event()
+    translate = e.fake_tr.translate
+    e.fake_tr.fail = 1
+
+    def gate(*args):
+        if e.fake_tr.calls == 1:
+            retrying.set()
+            release.wait(5)
+        return translate(*args)
+
+    monkeypatch.setattr(e.fake_tr, "translate", gate)
+    d.play(2, mic=tone(2))
+    d.play(2)
+    assert retrying.wait(5)
+    try:
+        with pytest.raises(TimeoutError):
+            d.s.stop(timeout=0.01)
+        assert not any(ev["type"] == "record_finished" for ev in e.events)
+    finally:
+        release.set()
+    assert e.stop_live()["untranslated"] == 0
+    assert e.fake_tr.calls == 2

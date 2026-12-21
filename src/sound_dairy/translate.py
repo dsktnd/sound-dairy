@@ -1,4 +1,4 @@
-"""日英翻訳（OPUS-MT を CTranslate2 形式に変換したモデルを CPU で実行）。"""
+"""日英翻訳（OPUS-MT と M2M-100 を CTranslate2 で実行）。"""
 
 from __future__ import annotations
 
@@ -23,9 +23,9 @@ def split_sentences(text: str, lang: str) -> List[str]:
     return [p for p in parts if p]
 
 
-class OpusMtTranslator:
+class LocalTranslator:
     """model_dirs: {("ja","en"): Path, ("en","ja"): Path}。各フォルダーに CTranslate2 モデルと
-    source.spm / target.spm を置く。初回使用時に読み込む。"""
+    OPUS-MT 用の source.spm / target.spm または M2M-100 の共通辞書を置く。"""
 
     def __init__(self, model_dirs: Dict[Tuple[str, str], Path], threads: int = 0):
         self.model_dirs = model_dirs
@@ -44,9 +44,13 @@ class OpusMtTranslator:
             tr = ctranslate2.Translator(
                 str(d), device="cpu", compute_type="int8", inter_threads=1, intra_threads=self.threads
             )
-            sp_src = spm.SentencePieceProcessor(model_file=str(d / "source.spm"))
-            sp_tgt = spm.SentencePieceProcessor(model_file=str(d / "target.spm"))
-            self._loaded[pair] = (tr, sp_src, sp_tgt)
+            multilingual = (d / "sentencepiece.bpe.model").is_file()
+            if multilingual:
+                sp_src = sp_tgt = spm.SentencePieceProcessor(model_file=str(d / "sentencepiece.bpe.model"))
+            else:
+                sp_src = spm.SentencePieceProcessor(model_file=str(d / "source.spm"))
+                sp_tgt = spm.SentencePieceProcessor(model_file=str(d / "target.spm"))
+            self._loaded[pair] = (tr, sp_src, sp_tgt, multilingual)
         return self._loaded[pair]
 
     def translate(self, text: str, src: str, tgt: str) -> str:
@@ -54,8 +58,19 @@ class OpusMtTranslator:
         if not sentences:
             return ""
         with self._lock:
-            tr, sp_src, sp_tgt = self._get((src, tgt))
+            tr, sp_src, sp_tgt, multilingual = self._get((src, tgt))
             batch = [sp_src.encode(s, out_type=str) + ["</s>"] for s in sentences]
-            results = tr.translate_batch(batch, beam_size=4, max_decoding_length=256)
-        outs = [sp_tgt.decode(r.hypotheses[0]).strip() for r in results]
+            if multilingual:
+                batch = [[f"__{src}__", *tokens] for tokens in batch]
+                results = tr.translate_batch(batch, target_prefix=[[f"__{tgt}__"] for _ in batch],
+                                             beam_size=3, max_decoding_length=256)
+            else:
+                results = tr.translate_batch(batch, beam_size=4, max_decoding_length=256)
+        # M2M-100 の先頭は指定した出力言語トークン。
+        start = 1 if multilingual else 0
+        outs = [sp_tgt.decode(r.hypotheses[0][start:]).strip() for r in results]
         return ("" if tgt == "ja" else " ").join(outs)
+
+
+# 既存の呼び出し元との互換性
+OpusMtTranslator = LocalTranslator

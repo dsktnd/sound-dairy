@@ -44,8 +44,20 @@ class SileroVad:
         self._h = np.zeros((1, 1, 128), dtype=np.float32)
         self._c = np.zeros((1, 1, 128), dtype=np.float32)
         self._ctx = np.zeros(_CONTEXT, dtype=np.float32)
+        self._silent_frames = 0
 
     def __call__(self, frame: np.ndarray) -> float:
+        # 長時間のデジタル無音を流し続けると、再開直後の声への反応が鈍くなる。
+        # 通常の終端判定を待ち、約1秒の連続ゼロで状態を初期化。環境音はそのまま判定する。
+        if frame.any():
+            self._silent_frames = 0
+        else:
+            self._silent_frames += 1
+            if self._silent_frames == 32:
+                self.reset()
+                self._silent_frames = 32
+            if self._silent_frames >= 32:
+                return 0.0
         x = np.concatenate([self._ctx, frame.astype(np.float32, copy=False)])[None, :]
         out, self._h, self._c = self._session.run(None, {"input": x, "h": self._h, "c": self._c})
         self._ctx = x[0, -_CONTEXT:]
@@ -72,6 +84,7 @@ class Chunk:
     overlap: float = 0.0
     prev_key: Optional[str] = None
     reason: str = ""
+    direction: Optional[str] = None
 
     @property
     def duration(self) -> float:
@@ -96,6 +109,7 @@ class Segmenter:
         self.cfg = cfg
         self.on_chunk = on_chunk
         self.interim = interim
+        self.direction: Optional[str] = None  # 次の発話から適用
         self.last_prob = 0.0
         self._preroll: deque = deque(maxlen=max(1, round(cfg.preroll_sec / FRAME_SEC)))
         self._pending = np.zeros(0, dtype=np.float32)
@@ -193,7 +207,7 @@ class Segmenter:
         if now - self._start >= cfg.max_utterance_sec:
             self._split(now)
             return
-        if self.interim and now - self._start >= self._next_interim:
+        if self.interim and not self._end_run and now - self._start >= self._next_interim:
             self._next_interim += cfg.interim_sec
             self._rev += 1
             self.on_chunk(self._chunk("interim", now))
@@ -202,6 +216,7 @@ class Segmenter:
         frames = list(self._preroll)
         self._preroll.clear()
         self.in_speech = True
+        self._direction = self.direction  # 暫定・途中確定・最終確定で統一
         self._frames = [f for _, f in frames]
         self._audio_t0 = frames[0][0]
         self._start = start
@@ -227,6 +242,7 @@ class Segmenter:
             overlap=self._overlap,
             prev_key=self._prev,
             reason=reason,
+            direction=self._direction,
         )
 
     def _finalize(self, reason: str) -> None:

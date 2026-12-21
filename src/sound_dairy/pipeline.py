@@ -125,7 +125,7 @@ class RecordPipeline:
         return fmt_pos(t)
 
     def _recognize(self, chunk: Chunk, final: bool):
-        direction = self.directions.get(chunk.source, "auto")
+        direction = chunk.direction or self.directions.get(chunk.source, "auto")
         lang, translate = parse_direction(direction)
         res = self.asr.transcribe(
             chunk.audio,

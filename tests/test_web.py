@@ -245,3 +245,47 @@ def test_records_folder_from_screen(web, tmp_path, monkeypatch):
     (tmp_path / "x.txt").write_text("")
     j = cmd(server, "settings_set", values={"records_dir": str(tmp_path / "x.txt" / "y")})
     assert not j["ok"] and "書き込めません" in j["error"]
+
+
+def test_reconnect_and_resume_after_total_input_loss(web):
+    app, server, events = web
+    rid = cmd(server, "start_live", mode="mic", name="復旧試験", directions={"mic": "ja-en"})["result"]["record_id"]
+    old = app.captures["mic"]
+    assert cmd(server, "set_direction", source="mic", direction="en-ja")["ok"]
+    assert cmd(server, "mute", source="mic", on=True)["ok"]
+    info = cmd(server, "app_info")["result"]
+    assert info["live_record"] == rid
+    opts = info["live_options"]
+    assert opts["directions"] == {"mic": "en-ja"}
+    assert opts["name"] == "復旧試験" and opts["mode"] == "mic" and opts["muted"] == {"mic": True}
+    assert cmd(server, "mute", source="mic", on=False)["ok"]
+    app._on_capture_error("mic", "lost")
+    assert app.info()["live"] == "paused"
+    assert cmd(server, "resume")["ok"]
+    assert old.stopped and not app.engine.live.lost["mic"]
+    assert cmd(server, "stop_live")["result"]["utterances"] == 2
+    assert app.info()["live_options"] is None
+
+
+def test_stop_during_device_open_releases_capture(web):
+    from concurrent.futures import ThreadPoolExecutor
+
+    app, _, _ = web
+    opening, release = threading.Event(), threading.Event()
+
+    def slow_open(*args):
+        opening.set()
+        assert release.wait(5)
+        return FakeCapture(*args)
+
+    app.capture_factory = slow_open
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        start = pool.submit(app.command, "start_live", {"mode": "mic"})
+        assert opening.wait(5)
+        stop = pool.submit(app.command, "stop_live", {})
+        try:
+            assert not stop.done()
+        finally:
+            release.set()
+        assert start.result()["record_id"] == stop.result()["record_id"]
+    assert not app.captures and FakeCapture.opened[0].stopped

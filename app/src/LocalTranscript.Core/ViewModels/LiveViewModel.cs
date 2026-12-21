@@ -141,10 +141,30 @@ public sealed class LiveViewModel : ObservableObject
 
     private void SetDirection(ref Options.Choice field, Options.Choice value, string source)
     {
+        var previous = field;
         if (!Set(ref field, value, source == "mic" ? nameof(MicDirection) : nameof(PcDirection))) return;
         // 会話中の変更は次の発話から適用する
         if (_isRecording && Active(source))
-            _ = SendSafe("set_direction", new() { ["source"] = source, ["direction"] = value.Value });
+            _ = ChangeDirectionAsync(source, previous, value);
+    }
+
+    private async Task ChangeDirectionAsync(string source, Options.Choice previous, Options.Choice value)
+    {
+        var record = _recordId;
+        try
+        {
+            await _engine.SendAsync("set_direction", new Dictionary<string, object?>
+                { ["source"] = source, ["direction"] = value.Value });
+        }
+        catch (Exception e)
+        {
+            if (_recordId != record) return;
+            LastError = e.Message;
+            if (source == "mic" && _micDirection == value)
+                Set(ref _micDirection, previous, nameof(MicDirection));
+            if (source == "pc" && _pcDirection == value)
+                Set(ref _pcDirection, previous, nameof(PcDirection));
+        }
     }
 
     private bool Active(string source) => _mode.Value == "both" || _mode.Value == source;

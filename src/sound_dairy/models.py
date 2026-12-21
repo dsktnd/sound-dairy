@@ -12,6 +12,9 @@ from typing import List
 
 from .settings import JA_MODEL_FOLDER, Settings
 
+M2M_FOLDER = "m2m100-418M-ct2-int8"
+M2M_REVISION = "71ff251591f41fa743595db5577a144460d77296"
+M2M_FILES = ("config.json", "shared_vocabulary.json", "sentencepiece.bpe.model", "model.bin")
 SHERPA_RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
 _SHERPA = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 # 話者分離: 区切り（pyannote segmentation 3.0、MIT）と声の特徴（3D-Speaker CAM++、Apache-2.0）
@@ -27,9 +30,28 @@ class ModelSpec:
     folder: str  # models_dir 内の保存名
     repo: str  # 配布元（Hugging Face）
     size: str
-    kind: str  # whisper / opus / gguf / sherpa
+    kind: str  # whisper / opus / m2m / gguf / sherpa / diar
     filename: str = ""
     url: str = ""  # Hugging Face 以外の配布元（sherpa-onnx の公式リリース）
+
+
+def m2m_installed(folder: Path) -> bool:
+    return all((folder / f).is_file() for f in M2M_FILES)
+
+
+def m2m_spec() -> ModelSpec:
+    return ModelSpec("en-ja", "翻訳 英→日", M2M_FOLDER, "mydubber-org/m2m100-418M-ct2-int8",
+                     "約 460 MB", "m2m")
+
+
+def english_translation(s: Settings) -> ModelSpec:
+    # 既存の導入先と明示的なカスタムパスは引き続き利用する。
+    if s.mt_en_ja != "opus-mt-en-jap" or (
+        not m2m_installed(s.resolve_model(M2M_FOLDER)) and opus_installed(s.resolve_model(s.mt_en_ja))
+    ):
+        return ModelSpec("en-ja", "翻訳 英→日（従来版）", s.mt_en_ja,
+                         "Helsinki-NLP/opus-mt-en-jap", "約 80 MB（変換後）", "opus")
+    return m2m_spec()
 
 
 def model_specs(s: Settings) -> List[ModelSpec]:
@@ -42,7 +64,7 @@ def model_specs(s: Settings) -> List[ModelSpec]:
         ModelSpec("diar", "話者分離（ファイル）", s.diarize_model, "pyannote segmentation 3.0 ＋ 3D-Speaker CAM++",
                   "約 35 MB", "diar", url=DIAR_EMBEDDING_URL),
         ModelSpec("ja-en", "翻訳 日→英", s.mt_ja_en, "Helsinki-NLP/opus-mt-ja-en", "約 80 MB（変換後）", "opus"),
-        ModelSpec("en-ja", "翻訳 英→日", s.mt_en_ja, "Helsinki-NLP/opus-mt-en-jap", "約 80 MB（変換後）", "opus"),
+        english_translation(s),
         ModelSpec("summary", "要約", s.llm_model, "Qwen/Qwen3-4B-GGUF", "約 2.5 GB", "gguf",
                   filename="Qwen3-4B-Q4_K_M.gguf"),
     ]
@@ -59,12 +81,18 @@ def is_bundled(s: Settings, spec: ModelSpec) -> bool:
     return b is not None and model_path(s, spec).parent == b
 
 
+def opus_installed(folder: Path) -> bool:
+    return all((folder / f).is_file() for f in ("model.bin", "source.spm", "target.spm"))
+
+
 def is_installed(s: Settings, spec: ModelSpec) -> bool:
     p = model_path(s, spec)
     if spec.kind == "gguf":
         return p.is_file()
+    if spec.kind == "m2m":
+        return m2m_installed(p)
     if spec.kind == "opus":
-        return (p / "model.bin").exists() and (p / "source.spm").exists()
+        return opus_installed(p)
     if spec.kind == "sherpa":
         return sherpa_installed(p)
     if spec.kind == "diar":
@@ -188,6 +216,13 @@ def download(s: Settings, spec: ModelSpec, log=print) -> Path:
         _download_diar(dest, log)
     elif spec.kind == "sherpa":
         _download_sherpa(spec, dest, log)
+    elif spec.kind == "m2m":
+        from huggingface_hub import snapshot_download
+
+        snapshot_download(spec.repo, revision=M2M_REVISION, local_dir=str(dest),
+                          allow_patterns=[*M2M_FILES, "LICENSE", "README.md"])
+        if not m2m_installed(dest) or not (dest / "LICENSE").is_file():
+            raise RuntimeError(f"英日翻訳モデルのファイルが不足しています: {dest}")
     elif spec.kind == "whisper":
         from huggingface_hub import snapshot_download
 
@@ -263,20 +298,28 @@ def import_from(s: Settings, src: Path, log=print) -> List[str]:
         raise FileNotFoundError(f"フォルダーが見つかりません: {src}")
     done: List[str] = []
     for m in model_specs(s):
-        candidates = [src / m.folder, src / "models" / m.folder]
-        if src.name == m.folder:
+        folders = [m.folder]
+        if m.key == "en-ja" and s.mt_en_ja == "opus-mt-en-jap":
+            folders = [M2M_FOLDER, s.mt_en_ja]
+        candidates = [path for name in folders
+                      for path in (src / name, src / "models" / name)]
+        if src.name in folders:
             candidates.insert(0, src)
         found = next((c for c in candidates if c.exists()), None)
         if found is None:
             continue
-        dest = s.models_path() / m.folder
+        dest = s.models_path() / (found.name if len(folders) > 1 else m.folder)
         dest.parent.mkdir(parents=True, exist_ok=True)
         log(f"導入中: {m.purpose} {found} → {dest}")
         if found.is_dir():
             shutil.copytree(found, dest, dirs_exist_ok=True)
         else:
             shutil.copy2(found, dest)
-        if is_installed(s, m):
+        if m.key == "en-ja":
+            valid = m2m_installed(dest) if found.name == M2M_FOLDER else opus_installed(dest)
+        else:
+            valid = is_installed(s, m)
+        if valid:
             done.append(m.key)
         else:
             log(f"  形式が正しくありません: {found}")

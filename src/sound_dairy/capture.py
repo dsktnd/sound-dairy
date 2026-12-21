@@ -8,6 +8,7 @@ soundcard ライブラリを使い、Windows ではマイクと出力機器の�
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 from typing import Callable, Dict, List, Optional
@@ -39,6 +40,8 @@ def open_device(source: str, name: Optional[str]):
     sc = _sc()
     if source == "mic":
         return sc.get_microphone(name) if name else sc.default_microphone()
+    if sys.platform == "darwin":
+        raise RuntimeError("macOS では音声入力をマイクのみにしてください。PC再生音の直接取得は非対応です。")
     speaker = sc.get_speaker(name) if name else sc.default_speaker()
     # 選択した出力機器で再生される音をループバックで取得する（通知や別アプリの音も含まれる）
     return sc.get_microphone(str(speaker.name), include_loopback=True)
@@ -83,18 +86,24 @@ class CaptureThread:
 
     def stop(self) -> None:
         self._stop.set()
-        self._reader.join(timeout=2)
-        try:
-            self._q.put_nowait(None)
-        except queue.Full:
-            pass
-        self._consumer.join(timeout=2)
+        if self._reader.ident is not None:
+            self._reader.join(timeout=2)
+        if self._consumer.is_alive():
+            # 読み取りの停止後も、取得済みの音声は末尾まで渡す。
+            # 一時停止時は LiveSession 側がすでに入力を拒否している。
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                pass
+            self._consumer.join(timeout=5)
 
     def _read(self) -> None:
         try:
             with self.device.recorder(samplerate=SAMPLE_RATE, channels=1, blocksize=BLOCK) as rec:
                 while not self._stop.is_set():
                     data = rec.record(numframes=BLOCK)
+                    if self._stop.is_set():
+                        break
                     if not len(data):
                         continue
                     now = time.monotonic()
@@ -121,8 +130,14 @@ class CaptureThread:
 
     def _consume(self) -> None:
         while True:
-            item = self._q.get()
-            if item is None or self._stop.is_set():
+            try:
+                item = self._q.get(timeout=0.2)
+            except queue.Empty:
+                # キューが満杯で終端を追加できなかった場合。
+                if self._stop.is_set() or not self._reader.is_alive():
+                    return
+                continue
+            if item is None:
                 return
             samples, arrived = item
             try:

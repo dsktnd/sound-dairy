@@ -161,9 +161,10 @@ Run "dotnet" @("publish", "app\src\LocalTranscript.App\LocalTranscript.App.cspro
 
 Step "配布フォルダーの組み立て"
 Copy-Item $EngineDir (Join-Path $App "engine") -Recurse
-if (Test-Path $Models) {
+if (-not $SkipTranslationModels) {
     New-Item -ItemType Directory (Join-Path $App "models") | Out-Null
-    foreach ($m in @("opus-mt-ja-en", "opus-mt-en-jap")) {
+    if (-not (Test-Path (Join-Path $Models "m2m100-418M-ct2-int8/LICENSE"))) { throw "M2M-100 の LICENSE がありません" }
+    foreach ($m in @("opus-mt-ja-en", "m2m100-418M-ct2-int8")) {
         $src = Join-Path $Models $m
         if (-not (Test-Path (Join-Path $src "model.bin"))) { throw "翻訳モデルの変換結果がありません: $src" }
         Copy-Item $src (Join-Path $App "models\$m") -Recurse
@@ -188,7 +189,7 @@ $env:SOUND_DAIRY_HOME = Join-Path $Build "selftest-home"
 $out = & (Join-Path $App "engine\python.exe") @EngineArgs selftest --require-ja
 $out | Write-Host
 if ($LASTEXITCODE -ne 0) { throw "同梱版の自己診断に失敗しました" }
-if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "同梱した翻訳モデルが見つかりません" }
+if (-not $SkipTranslationModels -and -not (($out -match "\[OK\] モデル ja-en: .*（同梱）") -and ($out -match "\[OK\] モデル en-ja: .*（同梱）"))) { throw "同梱した翻訳モデルが見つかりません" }
 if (-not $SkipJaModel -and -not ($out -match "日本語専用モデルで認識できました")) { throw "同梱した日本語専用モデルで認識できません" }
 if (-not $SkipJaModel -and -not ($out -match "話者分離を実行できました")) { throw "同梱した話者分離のモデルを実行できません" }
 Remove-Item Env:\SOUND_DAIRY_HOME
@@ -214,7 +215,7 @@ if (-not $SkipPortable) {
     $out | Write-Host
     if ($LASTEXITCODE -ne 0) { throw "ポータブル版の自己診断に失敗しました" }
     if (-not $SkipJaModel -and -not ($out -match "モデル asr-ja: .*（同梱）")) { throw "ポータブル版で同梱の日本語専用モデルが見つかりません" }
-    if (-not $SkipTranslationModels -and -not ($out -match "モデル ja-en: .*（同梱）")) { throw "ポータブル版で同梱の翻訳モデルが見つかりません" }
+    if (-not $SkipTranslationModels -and -not (($out -match "\[OK\] モデル ja-en: .*（同梱）") -and ($out -match "\[OK\] モデル en-ja: .*（同梱）"))) { throw "ポータブル版で同梱の翻訳モデルが見つかりません" }
     if (-not (Test-Path $PortableData)) { throw "ポータブル版のデータの場所（data）が使われていません" }
 
     # 画面（ブラウザ版）が表示でき、終了できることを確かめる（デモモード: 音声機器・モデルなし）

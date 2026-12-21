@@ -12,7 +12,13 @@ import re
 import numpy as np
 
 from .asr import AsrResult
-from .settings import SAMPLE_RATE
+
+
+# デモの文は表示確認用。実際の音声認識・翻訳では使わない。
+EXAMPLES = {
+    "ja": ("（デモ）明日の会議は午前10時からです。", "Tomorrow’s meeting starts at 10 a.m."),
+    "en": ("(demo) I’ll share the agenda this afternoon.", "今日の午後、議題を共有します。"),
+}
 
 
 class EnergyVad:
@@ -25,15 +31,13 @@ class EnergyVad:
 
 class DemoAsr:
     def transcribe(self, audio, language=None, prompt=None, skip_before=0.0, fast=False):
-        sec = max(0.0, len(audio) / SAMPLE_RATE - skip_before)
         lang = language or "ja"
-        text = f"（デモ）{sec:.1f}秒の発話です。" if lang == "ja" else f"(demo) A {sec:.1f} second utterance."
-        return AsrResult(text, lang, 1.0, False)
+        return AsrResult(EXAMPLES[lang][0], lang, 1.0, False)
 
 
 class DemoTranslator:
     def translate(self, text, src, tgt):
-        return f"[{tgt}] {text}"
+        return f"[{tgt}] {EXAMPLES[src][1]}"
 
 
 class DemoLLM:

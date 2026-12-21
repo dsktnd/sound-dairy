@@ -79,62 +79,129 @@ async function guarded(fn, msgId) {
 
 // --- 発話の一覧 -------------------------------------------------------------------
 class Transcript {
-  constructor(box) { this.box = box; this.rows = new Map(); }
-  clear() { this.box.replaceChildren(); this.rows.clear(); }
-  _nearBottom() { return this.box.scrollHeight - this.box.scrollTop - this.box.clientHeight < 60; }
+  constructor(box) {
+    this.box = box;
+    this.rows = new Map();
+    this.live = box.id === "live-transcript";
+    this.follow = true;
+    box.addEventListener("scroll", () => {
+      if (!box.clientHeight) return;
+      this.follow = box.scrollHeight - box.scrollTop - box.clientHeight < 36;
+      if (this.live) $("caption-latest").hidden = this.follow;
+    });
+  }
+  clear() {
+    this.box.replaceChildren();
+    this.rows.clear();
+    this.follow = true;
+    if (this.live) $("caption-latest").hidden = true;
+  }
+  scroll() {
+    if (!this.follow || this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      if (this.follow) this.box.scrollTop = this.box.scrollHeight;
+      this.frame = null;
+    });
+  }
   _row(ev) {
     let r = this.rows.get(ev.utterance_id);
     if (!r) {
       const text = el("div", { class: "text" });
       const tr = el("div", { class: "tr" });
+      const meta = this.live ? el("span", { class: "caption-meta" }) : null;
       const node = el("div", { class: "utt interim" },
         el("div", { class: "time" }, ev.time || ""),
         el("div", { class: `src ${ev.source || ""}${ev.speaker ? " spk spk-" + ((ev.speaker - 1) % 6) : ""}` },
-           ev.source_label || ""), text, tr);
-      r = { node, text, tr, final: false };
+           ev.source_label || ""), meta, text, tr);
+      r = { node, text, tr, meta, final: false, revision: -1 };
       this.rows.set(ev.utterance_id, r);
-      const stick = this._nearBottom();
-      this.box.append(node);
-      if (stick) this.box.scrollTop = this.box.scrollHeight;
+      // 同時入力では先に認識が終わった順と発話開始順が異なる。
+      if (this.live) {
+        node.dataset.start = ev.t_start;
+        node.dataset.source = ev.source;
+      }
+      let next = null;
+      if (this.live) {
+        let last = this.box.lastElementChild;
+        while (last && (+last.dataset.start > ev.t_start ||
+            (+last.dataset.start === ev.t_start && last.dataset.source > ev.source))) {
+          next = last;
+          last = last.previousElementSibling;
+        }
+      }
+      this.box.insertBefore(node, next);
     }
     return r;
   }
-  interim(ev) {
+  _set(ev, final) {
     const r = this._row(ev);
-    if (r.final) return;
-    r.text.textContent = ev.text;
-  }
-  final(ev) {
-    const r = this._row(ev);
-    r.final = true;
-    r.node.classList.remove("interim");
+    if (r.final || (!final && ev.revision < r.revision)) return;
+    r.final = final;
+    r.revision = ev.revision;
+    r.node.classList.toggle("interim", !final);
+    r.node.classList.toggle("translated", ev.translation_status === "ok");
+    r.text.lang = ev.language || "ja";
+    r.tr.lang = ev.language === "ja" ? "en" : "ja";
     r.text.replaceChildren(ev.text);
     if (ev.language_uncertain) r.text.append(el("span", { class: "flag" }, "言語要確認"));
-    if (ev.translation) r.tr.textContent = ev.translation;
+    r.tr.textContent = ev.translation || "";
+    if (r.meta) r.meta.textContent = r.text.lang.toUpperCase() + (final ? "" : " · 認識中");
+    this.scroll();
   }
+  interim(ev) { this._set(ev, false); }
+  final(ev) { this._set(ev, true); }
   discard(ev) {
     const r = this.rows.get(ev.utterance_id);
     if (r && !r.final) { r.node.remove(); this.rows.delete(ev.utterance_id); }
   }
   translation(ev) {
     const r = this.rows.get(ev.utterance_id);
-    if (!r || (ev.provisional && r.final && r.trFinal)) return;
+    if (!r || (ev.provisional && (r.final || ev.revision < r.revision))) return;
+    r.translationFailed = false;
     r.tr.textContent = ev.text + (ev.provisional ? "（暫定）" : "");
-    if (!ev.provisional) r.trFinal = true;
+    r.node.classList.toggle("translated", !!ev.text);
+    this.scroll();
   }
   translationFailed(ev) {
     const r = this.rows.get(ev.utterance_id);
-    if (r) r.tr.textContent = "翻訳に失敗しました（" + (ev.status || "再試行") + "）";
+    if (!r) return;
+    r.translationFailed = true;
+    r.node.classList.remove("translated");
+    r.tr.textContent = "翻訳に失敗しました（" + (ev.status || "再試行") + "）";
+    this.scroll();
   }
 }
 
 // --- 状態 -------------------------------------------------------------------------
 const state = {
-  info: null, liveRecord: null, liveState: "stopped", liveMode: "both", muted: { mic: false, pc: false },
+  info: null, directions: {}, liveRecord: null, liveState: "stopped", liveMode: "both", muted: { mic: false, pc: false },
   fileRecord: null, historySelected: null, settings: null,
 };
 const liveT = new Transcript($("live-transcript"));
 const fileT = new Transcript($("file-transcript"));
+for (const key of ["view", "size"]) {
+  const select = $("caption-" + key);
+  const saved = localStorage.getItem("caption-" + key);
+  if ([...select.options].some(o => o.value === saved)) select.value = saved;
+  liveT.box.dataset[key] = select.value;
+  select.addEventListener("change", () => {
+    liveT.box.dataset[key] = select.value;
+    localStorage.setItem("caption-" + key, select.value);
+    liveT.scroll();
+  });
+}
+$("caption-latest").onclick = () => { liveT.follow = true; liveT.scroll(); };
+function focusCaptions(on) {
+  document.body.classList.toggle("focus", on);
+  $("caption-focus").setAttribute("aria-pressed", String(on));
+  $("caption-focus").textContent = on ? "通常表示" : "字幕を拡大";
+  liveT.scroll();
+}
+$("caption-focus").onclick = () => focusCaptions(!document.body.classList.contains("focus"));
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && document.body.classList.contains("focus")) focusCaptions(false);
+});
+new ResizeObserver(() => liveT.scroll()).observe(liveT.box);
 
 function transcriptFor(ev) {
   if (ev.record_id && ev.record_id === state.liveRecord) return liveT;
@@ -159,32 +226,46 @@ function fillDirections(select, value) {
 }
 function applyLiveMode() {
   const mode = $("live-mode").value;
-  document.querySelectorAll("#tab-live [data-source]").forEach((n) => {
+  document.querySelectorAll(".inputs [data-source]").forEach((n) => {
     n.hidden = !(mode === "both" || mode === n.dataset.source);
   });
 }
 $("live-mode").addEventListener("change", applyLiveMode);
 
+const speaking = new Set();
 function setLiveUi(s) {
   state.liveState = s;
+  $("tab-live").dataset.state = s;
   const running = s === "listening" || s === "paused";
-  $("live-start").disabled = running || s === "stopping";
+  const busy = s === "starting" || s === "stopping";
+  $("live-start").disabled = running || busy;
   $("live-pause").disabled = !running;
   $("live-pause").textContent = s === "paused" ? "再開" : "一時停止";
   $("live-stop").disabled = !running;
-  $("live-mode").disabled = running;
-  $("live-name").disabled = running;
+  $("live-mode").disabled = running || busy;
+  $("live-name").disabled = running || busy;
+  $("live-hint").hidden = running || busy;
+  $("section-info").hidden = !running;
+  const status = { paused: "一時停止", stopped: "停止中", starting: "準備中", stopping: "保存中",
+    listening: speaking.size ? "発話中" : "無音待機" };
+  $("live-state").textContent = status[s];
+  $("caption-prompt").textContent = running || busy ? (s === "listening" ? "音声を待っています" : status[s]) : "音声を文字に起こして翻訳します";
+  $("caption-tip").textContent = running || busy ? "発話を認識すると、ここに字幕が表示されます。" : "入力と翻訳方向を選び、記録を開始してください。";
   for (const src of ["mic", "pc"]) {
+    $("dir-" + src).disabled = busy;
     $("mute-" + src).disabled = !running;
     $("mute-" + src).textContent = state.muted[src] ? "ミュート解除" : "ミュート";
+    $("mute-" + src).setAttribute("aria-pressed", String(state.muted[src]));
+    if (s !== "listening" || state.muted[src]) setMeter(src, -100, false);
   }
-  if (!running) for (const src of ["mic", "pc"]) setMeter(src, -100, false);
 }
 function setMeter(src, db, speech) {
   const m = $("meter-" + src);
-  const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+  const active = state.liveState === "listening" && !state.muted[src];
+  const pct = active ? Math.max(0, Math.min(100, ((db + 60) / 60) * 100)) : 0;
   m.style.width = pct + "%";
-  m.classList.toggle("speech", !!speech);
+  if (speech && active) speaking.add(src); else speaking.delete(src);
+  if (state.liveState === "listening") $("live-state").textContent = speaking.size ? "発話中" : "無音待機";
 }
 
 $("live-start").addEventListener("click", () => guarded(async () => {
@@ -192,15 +273,18 @@ $("live-start").addEventListener("click", () => guarded(async () => {
   const directions = {};
   if (mode !== "pc") directions.mic = $("dir-mic").value;
   if (mode !== "mic") directions.pc = $("dir-pc").value;
-  $("live-start").disabled = true;
+  setLiveUi("starting");
+  state.directions = directions;
+  $("live-clock").textContent = "00:00:00";
+  $("live-section").textContent = "01";
+  $("live-remaining").textContent = "";
   liveT.clear();
   state.muted = { mic: false, pc: false };
   try {
     const r = await api("start_live", { mode, name: $("live-name").value.trim() || null, directions });
     state.liveRecord = r.record_id;
     state.liveMode = mode;
-    setLiveUi("listening");
-    $("live-hint").hidden = true;
+    if (state.liveState !== "paused") setLiveUi("listening");
   } catch (e) {
     setLiveUi("stopped");
     throw e;
@@ -208,20 +292,21 @@ $("live-start").addEventListener("click", () => guarded(async () => {
 }, "live-msg"));
 
 $("live-pause").addEventListener("click", () => guarded(async () => {
-  if (state.liveState === "paused") { await api("resume"); setLiveUi("listening"); }
-  else { await api("pause"); setLiveUi("paused"); }
+  await api(state.liveState === "paused" ? "resume" : "pause");
 }, "live-msg"));
 
 $("live-stop").addEventListener("click", () => guarded(async () => {
   setLiveUi("stopping");
   $("live-state").textContent = "停止処理中（残りの音声を保存しています）";
-  const r = await api("stop_live");
+  let r;
+  try { r = await api("stop_live"); }
+  catch (e) { setLiveUi((await api("app_info")).live); throw e; }
   setLiveUi("stopped");
   $("live-state").textContent = "停止中";
   const msg = $("live-msg");
   msg.replaceChildren(
     `保存しました（確定 ${r.utterances} 件・区間 ${r.sections}` +
-      (r.untranslated ? `・翻訳未完了 ${r.untranslated} 件` : "") + "）。要約は順に作成します。 ",
+      (r.untranslated ? `・翻訳未完了 ${r.untranslated} 件` : "") + "）。 ",
     el("button", { class: "small", onclick: () => api("open_folder", { record_id: r.record_id }).catch((e) => toast(e.message)) }, "フォルダーを開く"));
   msg.classList.add("info");
   msg.hidden = false;
@@ -233,8 +318,13 @@ for (const src of ["mic", "pc"]) {
   }, "live-msg"));
   $("dir-" + src).addEventListener("change", () => {
     if (state.liveState === "listening" || state.liveState === "paused") {
-      api("set_direction", { source: src, direction: $("dir-" + src).value })
-        .then(() => toast("次の発話から反映します"), (e) => toast(e.message));
+      const select = $("dir-" + src);
+      const direction = select.value;
+      select.disabled = true;
+      api("set_direction", { source: src, direction })
+        .then(() => { state.directions[src] = direction; toast("次の発話から反映します"); },
+          e => { select.value = state.directions[src]; toast(e.message); })
+        .finally(() => { select.disabled = false; });
     }
   });
 }
@@ -515,7 +605,11 @@ async function loadModels() {
   $("models-body").replaceChildren(...list.map((m) => el("tr", {},
     el("td", {}, m.purpose),
     el("td", { class: m.installed ? "ok" : "ng" }, m.installed ? (m.bundled ? "同梱済み" : "導入済み") : "未導入"),
-    el("td", {}, m.size), el("td", { class: "muted" }, m.source))));
+    el("td", {}, m.size), el("td", { class: "muted" }, m.source),
+    el("td", {}, !m.installed || (m.key === "en-ja" && m.kind === "opus" && m.folder === "opus-mt-en-jap")
+      ? el("button", { class: "small", onclick: () => downloadModels([m.key]) },
+           m.installed ? "M2M-100 を取得（約460 MB）" : "取得")
+      : null))));
   const missing = list.filter((m) => !m.installed);
   $("models-download").disabled = !missing.length;
   return missing;
@@ -528,11 +622,15 @@ function modelsLog(line) {
   log.scrollTop = log.scrollHeight;
 }
 $("models-refresh").addEventListener("click", () => guarded(async () => { await api("models_reload"); await loadModels(); }));
-$("models-download").addEventListener("click", () => guarded(async () => {
-  const keys = await api("models_download");
-  if (!keys.length) { toast("すべて導入済みです"); return; }
-  $("models-download").disabled = true;
-}));
+function downloadModels(requested) {
+  return guarded(async () => {
+    const keys = await api("models_download", { keys: requested });
+    if (!keys.length) { toast("すべて導入済みです"); return; }
+    $("models-download").disabled = true;
+    document.querySelectorAll("#models-body button").forEach(button => button.disabled = true);
+  });
+}
+$("models-download").addEventListener("click", () => downloadModels([]));
 $("models-import").addEventListener("click", () => guarded(async () => {
   const path = $("import-path").value.trim();
   if (!path) throw new Error("取り込むフォルダーの場所を入力してください");
@@ -550,9 +648,18 @@ function onEvent(ev) {
     case "translation": transcriptFor(ev)?.translation(ev); break;
     case "translation_failed": transcriptFor(ev)?.translationFailed(ev); break;
     case "state":
-      if (ev.record_id) state.liveRecord = ev.record_id;
-      $("live-state").textContent = ev.state + (ev.reason ? `（${ev.reason}）` : "");
-      if (ev.state === "一時停止" && state.liveState === "listening") setLiveUi("paused");
+      if (ev.record_id && ev.record_id !== state.liveRecord) {
+        liveT.clear();
+        state.liveRecord = ev.record_id;
+      }
+      if (ev.state === "一時停止") setLiveUi("paused");
+      if (ev.state === "無音待機") setLiveUi("listening");
+      if (ev.state === "停止処理中") setLiveUi("stopping");
+      if (ev.reason) showMsg("live-msg", ev.reason);
+      break;
+    case "direction":
+      state.directions[ev.source] = ev.direction;
+      $("dir-" + ev.source).value = ev.direction;
       break;
     case "level": setMeter(ev.source, ev.db, ev.speech); break;
     case "clock":
@@ -570,10 +677,18 @@ function onEvent(ev) {
       break;
     case "device": toast(`${ev.source === "mic" ? "マイク" : "PC音声"}: ${ev.name}`); break;
     case "error":
+      if (ev.kind === "asr_failed") transcriptFor(ev)?.discard(ev);
+      if (ev.kind === "input_lost") setMeter(ev.source, -100, false);
       if (ev.kind === "input_lost") showMsg("live-msg", `${ev.source === "mic" ? "マイク" : "PC音声"}の入力が途切れました: ${ev.message}`);
       else if (ev.kind !== "command") toast(ev.message);
       break;
     case "record_finished": {
+      if (ev.record_id === state.liveRecord) {
+        setLiveUi("stopped");
+        for (const row of liveT.rows.values()) {
+          if (row.translationFailed) row.tr.textContent = "翻訳未完了";
+        }
+      }
       const jid = jobByRecord(ev.record_id);
       if (jid) setJob(jid, { status: ev.status === "completed" ? "done" : "interrupted",
                              detail: `確定 ${ev.utterances} 件` + (ev.status === "completed" ? "" : `・${ev.message || "中断"}`) });
@@ -644,11 +759,55 @@ function onEvent(ev) {
   }
 }
 
+// 再読込・再接続時は、取得中に届くイベントを一時保留してから到着順に適用する。
+async function restoreLive(info) {
+  const rid = info.live_record || state.liveRecord;
+  if (info.live_options) {
+    const opts = info.live_options;
+    state.liveRecord = rid;
+    state.liveMode = $("live-mode").value = opts.mode;
+    $("live-name").value = opts.name;
+    state.muted = opts.muted;
+    state.directions = opts.directions;
+    for (const [src, dir] of Object.entries(opts.directions)) $("dir-" + src).value = dir;
+    $("live-clock").textContent = hms(opts.elapsed);
+    applyLiveMode();
+  }
+  setLiveUi(info.live);
+  if (!rid) return;
+  const record = await api("record", { record_id: rid });
+  liveT.clear();
+  for (const u of record.utterances) {
+    liveT.final({ ...u, utterance_id: u.id, translation: u.translation ||
+      ({ pending: "翻訳中", failed: "翻訳未完了" }[u.translation_status] || null) });
+  }
+}
+
 let es;
 function connect() {
   es = new EventSource("/api/events?token=" + encodeURIComponent(TOKEN));
-  es.onopen = () => { $("conn").textContent = "接続中"; $("conn").className = "badge ok"; };
-  es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (e) { console.error(e); } };
+  let pending = null;
+  es.onopen = async () => {
+    $("conn").textContent = "接続中";
+    $("conn").className = "badge ok";
+    const queue = [];
+    pending = queue;
+    try {
+      await restoreLive(await api("app_info"));
+    } catch (e) { showMsg("live-msg", e.message); }
+    finally {
+      if (pending === queue) {
+        pending = null;
+        for (const ev of queue) onEvent(ev);
+      }
+    }
+  };
+  es.onmessage = (m) => {
+    try {
+      const ev = JSON.parse(m.data);
+      if (pending) pending.push(ev); else onEvent(ev);
+    } catch (e) { console.error(e); }
+  };
   es.onerror = () => { $("conn").textContent = "切断（再接続中）"; $("conn").className = "badge ng"; };
 }
 
@@ -698,7 +857,6 @@ window.addEventListener("beforeunload", (e) => {
     document.body.prepend(el("div", { class: "notice" }, "起動時に表示されたアドレス（#token= を含む）から開き直してください。"));
     return;
   }
-  connect();
   try {
     state.info = await api("app_info");
   } catch (e) {
@@ -706,16 +864,20 @@ window.addEventListener("beforeunload", (e) => {
     return;
   }
   $("version").textContent = state.info.version;
+  $("live-mode").value = state.info.default_mode || "both";
+  if (!state.info.pc_available) {
+    for (const option of $("live-mode").options) option.disabled = option.value !== "mic";
+    $("live-hint").textContent = "macOS ではマイク入力を使います。音声認識と翻訳はこの端末で行います。";
+  }
   $("home-path").textContent = state.info.home + (state.info.portable ? "（ポータブル版）" : "");
   state.settings = await api("settings_get");
   applyDefaults();
-  applyLiveMode();
-  if (state.info.live_record) {
-    state.liveRecord = state.info.live_record;
-    setLiveUi(state.info.live);
-  } else {
-    setLiveUi("stopped");
+  if (state.info.demo) {
+    $("dir-mic").value = "ja-en";
+    $("dir-pc").value = "en-ja";
   }
+  applyLiveMode();
+  connect();
   if (state.info.recovered?.length) toast(`前回異常終了した記録 ${state.info.recovered.length} 件を復旧しました（履歴に「未完了」で表示）`);
   await updateReadiness();
   loadFileQueue().catch(() => {});

@@ -10,7 +10,7 @@
 </head>
 <body>
 <header class="top">
-  <h1>Local Transcript <span id="version" class="muted"></span></h1>
+  <h1><img src="/icon.svg" width="30" height="30" alt="">Local Transcript <span id="version" class="muted"></span></h1>
   <nav id="tabs" role="tablist">
     <button role="tab" data-tab="live" class="active">ライブ</button>
     <button role="tab" data-tab="file">ファイル</button>
@@ -29,39 +29,67 @@
 <main>
   <!-- ライブ -->
   <section id="tab-live" class="tab active">
-    <div class="panel controls">
-      <label>入力
-        <select id="live-mode">
-          <option value="mic">マイクのみ</option>
-          <option value="pc">PC再生音のみ</option>
-          <option value="both" selected>マイク＋PC再生音</option>
-        </select>
-      </label>
-      <label>記録名 <input id="live-name" placeholder="例: 設計定例（空欄なら日時）"></label>
-      <label data-source="mic">マイクの翻訳 <select id="dir-mic" class="direction"></select></label>
-      <label data-source="pc">PC音声の翻訳 <select id="dir-pc" class="direction"></select></label>
+    <div class="live-bar">
+      <div class="session-status"><strong id="live-clock">00:00:00</strong>
+        <span id="live-state" role="status">停止中</span>
+      </div>
       <div class="buttons">
-        <button id="live-start" class="primary">開始</button>
+        <button id="live-start" class="primary" disabled>記録を開始</button>
         <button id="live-pause" disabled>一時停止</button>
         <button id="live-stop" class="danger" disabled>停止</button>
       </div>
     </div>
-    <div class="panel status-row">
-      <div class="meter-box" data-source="mic">
-        <span>マイク</span><div class="meter"><div id="meter-mic"></div></div>
-        <button id="mute-mic" class="small" disabled>ミュート</button>
+    <div id="live-msg" class="msg" role="status" hidden></div>
+    <div class="live-layout">
+      <aside class="panel inputs">
+        <h2>記録の設定</h2>
+        <label>記録名 <input id="live-name" placeholder="空欄なら日時を使用"></label>
+        <label>音声入力
+          <select id="live-mode">
+            <option value="mic">マイクのみ</option>
+            <option value="pc">PC再生音のみ</option>
+            <option value="both" selected>マイク＋PC再生音</option>
+          </select>
+        </label>
+        <div class="channel mic" data-source="mic">
+          <div><strong>マイク</strong><button id="mute-mic" class="small" disabled>ミュート</button></div>
+          <div class="meter"><div id="meter-mic"></div></div>
+          <select aria-label="マイクの翻訳" id="dir-mic" class="direction"></select>
+        </div>
+        <div class="channel pc" data-source="pc">
+          <div><strong>PC音声</strong><button id="mute-pc" class="small" disabled>ミュート</button></div>
+          <div class="meter"><div id="meter-pc"></div></div>
+          <select aria-label="PC音声の翻訳" id="dir-pc" class="direction"></select>
+        </div>
+        <p id="live-hint" class="hint">「記録を開始」を押すまで音声は取得しません。音声認識と翻訳はこの端末で行います。</p>
+        <div id="section-info" hidden>区間 <strong id="live-section">01</strong> <span id="live-remaining" class="muted"></span></div>
+      </aside>
+      <div class="panel captions">
+        <div class="caption-tools">
+          <h2>ライブ字幕</h2>
+          <select id="caption-view" aria-label="字幕の表示">
+            <option value="both">原文と訳文</option>
+            <option value="text">原文のみ</option>
+            <option value="translation">訳文優先</option>
+          </select>
+          <select id="caption-size" aria-label="字幕の文字サイズ">
+            <option value="normal">標準</option>
+            <option value="large">大</option>
+            <option value="xl">特大</option>
+          </select>
+          <button id="caption-focus" aria-pressed="false" title="Esc で戻る">字幕を拡大</button>
+        </div>
+        <div id="live-transcript" class="transcript" tabindex="0" role="log" aria-label="ライブ字幕" aria-live="polite"></div>
+        <div class="caption-empty">
+          <svg width="180" height="66" viewBox="0 0 180 66" aria-hidden="true">
+            <path d="M6 31v4m12-9v14m12-20v26m12-19v12m12-26v40M66 6v54m12-40v26M90 24v18m12-32v46m12-54v62m12-45v28m12-22v16m12-22v28m12-21v14m12-9v4" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
+          </svg>
+          <strong id="caption-prompt">音声を文字に起こして翻訳します</strong>
+          <span id="caption-tip">入力と翻訳方向を選び、記録を開始してください。</span>
+        </div>
+        <button id="caption-latest" hidden>↓ 最新へ</button>
       </div>
-      <div class="meter-box" data-source="pc">
-        <span>PC音声</span><div class="meter"><div id="meter-pc"></div></div>
-        <button id="mute-pc" class="small" disabled>ミュート</button>
-      </div>
-      <div><span class="label">状態</span> <strong id="live-state">停止中</strong></div>
-      <div><span class="label">経過</span> <strong id="live-clock">--:--:--</strong></div>
-      <div><span class="label">区間</span> <strong id="live-section">-</strong> <span id="live-remaining" class="muted"></span></div>
     </div>
-    <p id="live-hint" class="hint">「開始」を押すまでマイク・PC音声にはアクセスしません。マイクとPC音声を同時に使うときはヘッドセットを推奨します。</p>
-    <div id="live-msg" class="msg" hidden></div>
-    <div id="live-transcript" class="transcript" aria-live="polite"></div>
   </section>
 
   <!-- ファイル -->
@@ -160,11 +188,11 @@
     <div class="panel">
       <p>文字起こし・翻訳・要約に使うモデルです。取得したモデルはこの PC に保存され、以後はインターネットに接続せずに動きます。音声を外部に送ることはありません。</p>
       <table class="models">
-        <thead><tr><th>用途</th><th>状態</th><th>容量</th><th>配布元</th></tr></thead>
+        <thead><tr><th>用途</th><th>状態</th><th>容量</th><th>配布元</th><th>個別取得</th></tr></thead>
         <tbody id="models-body"></tbody>
       </table>
       <div class="buttons">
-        <button id="models-download" class="primary">未導入のモデルを取得</button>
+        <button id="models-download" class="primary">未導入のモデルをすべて取得</button>
         <button id="models-refresh">再確認</button>
       </div>
     </div>

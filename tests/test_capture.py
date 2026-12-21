@@ -92,3 +92,55 @@ def test_diag_log_rotation_and_warnings(tmp_path, monkeypatch):
         warnings.showwarning = old
     assert d.take("discontinuity") == 3
     assert "ほかの警告" in path.read_text(encoding="utf-8")
+
+
+def test_cli_forwards_capture_arrival(monkeypatch, make_engine):
+    from types import SimpleNamespace
+    from sound_dairy import cli
+    from conftest import tone
+
+    e = make_engine()
+    answers = iter(["", "q"])
+    monkeypatch.setattr("builtins.input", lambda *a: next(answers))
+    monkeypatch.setattr(cli, "_engine", lambda args: e)
+
+    class Mic:
+        name = "test"
+
+        def __init__(self, src, device, on_audio, on_error):
+            self.on_audio = on_audio
+
+        def start(self):
+            self.on_audio("mic", tone(1), time.monotonic())
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(capture, "CaptureThread", Mic)
+    assert cli.cmd_live(SimpleNamespace(mode="mic", name="test", mic_device=None)) == 0
+    assert any(ev["type"] == "final" for ev in e.events)
+
+
+def test_stop_preserves_queued_audio(monkeypatch):
+    dev = FakeDevice()
+    monkeypatch.setattr(capture, "open_device", lambda s, n: dev)
+    release = threading.Event()
+    got = []
+
+    def accept(src, data, arrived):
+        got.append(arrived)
+        release.wait(3)
+
+    c = capture.CaptureThread("mic", None, accept, lambda *a: None)
+    c.start()
+    end = time.monotonic() + 3
+    while c.backlog < 4 and time.monotonic() < end:
+        time.sleep(0.01)
+    closer = threading.Thread(target=c.stop)
+    closer.start()
+    try:
+        assert c._stop.wait(2)
+    finally:
+        release.set()
+        closer.join(5)
+    assert len(got) == c.stats["blocks"] >= 4

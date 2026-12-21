@@ -42,6 +42,18 @@ public class LiveViewModelTests
     }
 
     [Fact]
+    public async Task Rejected_direction_restores_previous_choice()
+    {
+        var (vm, engine, _) = Make("mic");
+        await vm.StartCommand.ExecuteAsync();
+        var original = vm.MicDirection;
+        engine.Reply = (_, _) => new InvalidOperationException("モデルがありません");
+        vm.MicDirection = Options.Directions.First(d => d.Value == "en-ja");
+        Assert.Equal(original, vm.MicDirection);
+        Assert.Equal("モデルがありません", vm.LastError);
+    }
+
+    [Fact]
     public async Task Pause_releases_inputs_and_resume_reopens()
     {
         var (vm, engine, devices) = Make();

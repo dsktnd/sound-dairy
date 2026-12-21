@@ -23,7 +23,7 @@
                 <Button Content="再確認" Command="{Binding RefreshCommand}" />
             </StackPanel>
             <TextBlock Foreground="#777" TextWrapping="Wrap" Margin="0,0,0,8"
-                       Text="一括取得は、このボタンを押したときだけネットワークに接続します。ローカル導入では、別の PC で取得したモデルのフォルダー（faster-whisper-small、opus-mt-ja-en、opus-mt-en-jap、Qwen3-4B-Q4_K_M.gguf を含むフォルダー）を選んでください。通常の利用時は更新確認や利用統計の送信を行いません。" />
+                       Text="一括取得は、このボタンを押したときだけネットワークに接続します。ローカル導入では、別の PC で取得したモデルのフォルダー（faster-whisper-small、opus-mt-ja-en、m2m100-418M-ct2-int8、Qwen3-4B-Q4_K_M.gguf を含むフォルダー）を選んでください。通常の利用時は更新確認や利用統計の送信を行いません。" />
         </StackPanel>
         <ListBox ItemsSource="{Binding Log}" FontFamily="Consolas" FontSize="12" />
     </DockPanel>
