@@ -127,10 +127,27 @@
 
   <!-- 履歴 -->
   <section id="tab-history" class="tab">
-    <div class="history-views" role="tablist">
-      <button type="button" id="view-list" class="active" aria-pressed="true">一覧</button>
-      <button type="button" id="view-cal" aria-pressed="false">カレンダー</button>
+    <div class="history-toolbar">
+      <div class="history-views" role="tablist">
+        <button type="button" id="view-list" class="active" aria-pressed="true">一覧</button>
+        <button type="button" id="view-cal" aria-pressed="false">カレンダー</button>
+      </div>
+      <button type="button" id="bulk-redate" class="small">ファイル名から日時を一括で直す</button>
     </div>
+    <dialog id="redate-dialog" class="redate-dialog">
+      <h2>ファイル名から録音日時を直す</h2>
+      <p id="redate-intro"></p>
+      <div class="redate-table-wrap"><table class="redate-table">
+        <thead><tr><th><input type="checkbox" id="redate-all" checked aria-label="すべて選ぶ"></th>
+          <th>記録</th><th>いまの日時</th><th>ファイル名の日時</th></tr></thead>
+        <tbody id="redate-rows"></tbody>
+      </table></div>
+      <p class="hint">ライブ記録・手で入力した日時・ファイル名に日時がない記録は変えません。発話の時刻と出力ファイルも直します。</p>
+      <div class="buttons">
+        <button type="button" id="redate-apply" class="primary">直す</button>
+        <button type="button" id="redate-cancel">やめる</button>
+      </div>
+    </dialog>
     <div class="history" id="history-wrap">
       <div class="panel cal-pane" id="cal-pane" hidden>
         <div class="cal-head">

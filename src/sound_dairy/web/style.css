@@ -284,3 +284,18 @@ body.focus .live-bar { padding: 10px 0; }
 .block.short .t { flex-shrink: 0; }
 .block.short.narrow .t { display: none; }  /* 重なって幅が狭い短い帯は名前だけ（時刻はマウスを載せると出る） */
 #week-empty { text-align: center; margin: 8px 0; }
+
+/* ファイル名から日時を一括で直す */
+.history-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.history-toolbar .history-views { margin-bottom: 0; }
+.history-toolbar #bulk-redate { margin-left: auto; }
+.redate-dialog { border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; width: min(860px, 94vw);
+                 background: var(--panel); color: var(--text); }
+.redate-dialog::backdrop { background: #0006; }
+.redate-dialog h2 { margin: 0 0 8px; font-size: 17px; }
+.redate-table-wrap { max-height: 50vh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.redate-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.redate-table th, .redate-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.redate-table th { position: sticky; top: 0; background: var(--panel); }
+.redate-table td:first-child, .redate-table th:first-child { width: 28px; }
+.small-text { font-size: 11px; word-break: break-all; }

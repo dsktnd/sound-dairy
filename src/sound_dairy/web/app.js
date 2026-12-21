@@ -637,6 +637,40 @@ function layoutOverlaps(list) {
   if (group.length) flush();
 }
 
+// --- ファイル名から録音日時を一括で直す（以前の版で処理した記録など） ---
+const fmtDt = (iso) => (iso || "").replace("T", " ").slice(0, 19);
+$("bulk-redate").addEventListener("click", () => guarded(async () => {
+  const rows = await api("recorded_from_names_preview");
+  if (!rows.length) { toast("直す記録はありません（ファイル名の日時と同じか、ファイル名に日時がありません）"); return; }
+  $("redate-intro").textContent = `${rows.length} 件の記録の録音日時を、元のファイル名の日時に直します。直さない記録はチェックを外してください。`;
+  $("redate-rows").replaceChildren(...rows.map((r) => el("tr", {},
+    el("td", {}, el("input", { type: "checkbox", checked: true, "data-id": r.id, "aria-label": r.name })),
+    el("td", {}, el("div", {}, r.name), el("div", { class: "muted small-text" }, r.file)),
+    el("td", { class: "muted" }, r.current.source === "processed" ? `不明（処理: ${fmtDt(r.current.start)}）`
+                                                                 : `${fmtDt(r.current.start)}（${r.current.label}）`),
+    el("td", {}, fmtDt(r.new)))));
+  $("redate-all").checked = true;
+  $("redate-dialog").showModal();
+}));
+$("redate-all").addEventListener("change", () => {
+  for (const c of $("redate-rows").querySelectorAll("input[type=checkbox]")) c.checked = $("redate-all").checked;
+});
+$("redate-cancel").addEventListener("click", () => $("redate-dialog").close());
+$("redate-apply").addEventListener("click", () => guarded(async () => {
+  const ids = [...$("redate-rows").querySelectorAll("input[type=checkbox]:checked")].map((c) => c.dataset.id);
+  if (!ids.length) { toast("直す記録を選んでください"); return; }
+  $("redate-apply").disabled = true;
+  try {
+    const res = await api("recorded_from_names_apply", { ids });
+    $("redate-dialog").close();
+    toast(`${res.updated.length} 件の録音日時を直しました` + (res.failed.length ? `（${res.failed.length} 件は直せませんでした）` : ""));
+    if (state.historySelected && res.updated.includes(state.historySelected)) await showRecord(state.historySelected);
+    else await loadHistory();
+  } finally {
+    $("redate-apply").disabled = false;
+  }
+}));
+
 // 録音日時（ファイルの記録は直せる）
 function recordedLine(d) {
   const rc = d.recorded;

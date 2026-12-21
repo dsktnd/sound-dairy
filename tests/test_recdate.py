@@ -151,3 +151,37 @@ def test_redetect_from_file_name(make_engine, tmp_path):
     r2 = e.add_file(str(q), wait=True)
     with pytest.raises(ValueError, match="ファイル名"):
         e.recorded_from_name(r2["record_id"])
+
+
+def test_bulk_redetect_from_file_names(make_engine, tmp_path):
+    e = make_engine()
+    end = datetime(2024, 12, 25, 10, 0)
+    a = e.add_file(str(_file(tmp_path, "TX02_MIC016_20241221_080125_orig.wav", end)), wait=True)["record_id"]
+    b = e.add_file(str(_file(tmp_path, "TX01_MIC003_20241222_140000_orig.wav", end)), wait=True)["record_id"]
+    c = e.add_file(str(_file(tmp_path, "meeting.wav", end)), wait=True)["record_id"]  # ファイル名に日時なし
+    m = e.add_file(str(_file(tmp_path, "TX01_MIC004_20241223_090000_orig.wav", end)), wait=True)["record_id"]
+    assert e.recorded_from_names_preview() == []  # いまの版で処理したものは、すでにファイル名の日時
+    # 以前の版で処理した状態にする: a は日時なし、b は WAV の中の日時、m は手入力
+    e.set_recorded_at(a, None)
+    e.set_recorded_at(b, "2024-12-22T23:00:00")
+    rb = e.store.record(b)
+    e.store.update_record(b, settings_json=__import__("json").dumps(
+        {**rb.settings, "recorded": {**rb.settings["recorded"], "source": "metadata", "label": "ファイル内の記録"}}))
+    e.set_recorded_at(m, "2024-12-01T12:00:00")
+    prev = e.recorded_from_names_preview()
+    assert [(x["id"], x["new"]) for x in prev] == [(a, "2024-12-21T08:01:25"), (b, "2024-12-22T14:00:00")]
+    assert prev[0]["current"]["source"] == "processed" and prev[1]["current"]["start"] == "2024-12-22T23:00:00"
+    res = e.recorded_from_names_apply([a, b, c, m])  # 対象外（c・m）は無視する
+    assert sorted(res["updated"]) == sorted([a, b]) and res["failed"] == []
+    assert e.record_detail(a)["recorded"]["start"] == "2024-12-21T08:01:25"
+    assert e.record_detail(b)["utterances"][0]["time"] == "14:00:00"
+    assert e.record_detail(m)["recorded"]["start"] == "2024-12-01T12:00:00"  # 手入力はそのまま
+    assert e.recorded_from_names_preview() == []
+
+
+def test_bulk_preview_hides_upload_prefix(make_engine, tmp_path):
+    e = make_engine()
+    rec = e.store.create_record(name="x", kind="file", folder=e.root / "x", interval_sec=60, settings={},
+                                status="completed", source_path=str(tmp_path / "uploads" / "1a2b3c4d_TX02_MIC016_20241221_080125_orig.wav"))
+    prev = e.recorded_from_names_preview()
+    assert [(x["id"], x["file"], x["new"]) for x in prev] == [(rec.id, "TX02_MIC016_20241221_080125_orig.wav", "2024-12-21T08:01:25")]

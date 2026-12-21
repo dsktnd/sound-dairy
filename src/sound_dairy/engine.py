@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -528,6 +529,48 @@ class Engine:
         self.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
         return self.record_detail(rec.id)
 
+    def _name_time(self, rec):
+        """記録の元のファイル名から読める録音開始日時（なければ None）。"""
+        from .recdate import from_filename
+
+        src = Path(rec.source_path or "")
+        return from_filename(src.name, upload=src.parent.name == "uploads") if src.name else None
+
+    def recorded_from_names_preview(self) -> List[dict]:
+        """ファイル名から日時を一括で決め直す前の確認用。直す記録と、いまの日時・新しい日時。
+        ライブ記録・手で入力した日時・処理中の記録・ファイル名に日時がない記録は対象外。"""
+        out = []
+        for rec in self.store.records(limit=1_000_000):
+            if rec.kind != "file" or rec.status in ("processing", "held", "running"):
+                continue
+            if (rec.settings.get("recorded") or {}).get("source") == "manual":
+                continue
+            dt = self._name_time(rec)
+            if dt is None:
+                continue
+            new = dt.isoformat(timespec="seconds")
+            cur = self.recorded_span(rec)
+            if cur["start"] == new and cur["source"] == "filename":
+                continue  # すでにファイル名の日時
+            src = Path(rec.source_path)
+            shown = re.sub(r"^[0-9a-f]{8}_", "", src.name) if src.parent.name == "uploads" else src.name
+            out.append({"id": rec.id, "name": rec.name, "file": shown,
+                        "current": cur, "new": new})
+        return sorted(out, key=lambda x: x["new"])
+
+    def recorded_from_names_apply(self, ids: Optional[List[str]] = None) -> dict:
+        """確認した記録（ids。省略時は確認用の一覧すべて）の録音日時をファイル名から決め直す。"""
+        targets = {x["id"] for x in self.recorded_from_names_preview()}
+        ids = list(targets) if ids is None else [i for i in ids if i in targets]
+        done, failed = [], []
+        for rid in ids:
+            try:
+                self.recorded_from_name(rid)
+                done.append(rid)
+            except Exception as e:  # noqa: BLE001  1 件の失敗で止めない
+                failed.append({"id": rid, "error": str(e)})
+        return {"updated": done, "failed": failed}
+
     def recorded_span(self, rec) -> dict:
         """記録の開始・終了の日時と、その出どころ（カレンダー・履歴の表示用）。"""
         length = rec.duration if rec.duration else rec.position
@@ -754,6 +797,10 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         return engine.calendar(m["year"], m["month"])
     if cmd == "recorded_from_name":
         return engine.recorded_from_name(m["record_id"])
+    if cmd == "recorded_from_names_preview":
+        return engine.recorded_from_names_preview()
+    if cmd == "recorded_from_names_apply":
+        return engine.recorded_from_names_apply(m.get("ids"))
     if cmd == "set_recorded_at":
         return engine.set_recorded_at(m["record_id"], m.get("start"))
     if cmd == "retranslate":
