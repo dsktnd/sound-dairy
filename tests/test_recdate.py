@@ -1,0 +1,125 @@
+"""録音日時の取得と、カレンダー・日時の修正。"""
+
+import os
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from conftest import silence, tone, write_wav
+from sound_dairy.recdate import from_filename, from_metadata, parse_meta_time, recording_time
+
+NOW = datetime(2026, 12, 21, 12, 0, 0)
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("20241215_143000.m4a", datetime(2024, 12, 15, 14, 30, 0)),
+    ("2024-12-15 14.30.05.mp3", datetime(2024, 12, 15, 14, 30, 5)),
+    ("会議_2024-12-15_1430.wav", datetime(2024, 12, 15, 14, 30, 0)),
+    ("REC20241215143000.wav", datetime(2024, 12, 15, 14, 30, 0)),
+    ("241215_1430.mp3", datetime(2024, 12, 15, 14, 30, 0)),
+])
+def test_dates_in_file_names(name, expected):
+    assert from_filename(name, NOW) == expected
+
+
+def test_upload_prefix_is_ignored(tmp_path):
+    assert from_filename("1a2b3c4d_241215_1430.m4a", NOW, upload=True) == datetime(2024, 12, 15, 14, 30)
+    assert from_filename("1a2b3c4d_meeting.m4a", NOW, upload=True) is None
+    up = tmp_path / "uploads"
+    up.mkdir()
+    p = write_wav(up / "deadbeef_241215_1430.wav", tone(1))
+    assert recording_time(p, 1.0, meta={}, now=NOW).start == datetime(2024, 12, 15, 14, 30)
+
+
+@pytest.mark.parametrize("name", ["録音 (3).m4a", "meeting.wav", "20241315_143000.wav", "20301215_143000.wav",
+                                  "track_123456_7890.mp3"])
+def test_names_without_a_usable_date(name):
+    assert from_filename(name, NOW) is None
+
+
+def test_metadata_times():
+    local = datetime(2024, 12, 15, 5, 30).replace(tzinfo=__import__("datetime").timezone.utc).astimezone().replace(tzinfo=None)
+    assert parse_meta_time("2024-12-15T05:30:00.000000Z") == local
+    assert parse_meta_time("2024-12-15T14:30:00+0900") == datetime(2024, 12, 15, 5, 30).replace(
+        tzinfo=__import__("datetime").timezone.utc).astimezone().replace(tzinfo=None)
+    assert parse_meta_time("2024-12-15 14:30:00") == datetime(2024, 12, 15, 14, 30)  # BWF（この PC の時刻）
+    assert parse_meta_time("2024") is None and parse_meta_time("2024-12-15") is None
+    assert from_metadata({"creation_time": "1970-01-01T00:00:00Z"}, NOW) is None  # 未設定の値
+    assert from_metadata({"date": "2024", "creation_time": "2024-12-15 14:30:00"}, NOW) == datetime(2024, 12, 15, 14, 30)
+
+
+def test_priority_metadata_then_name_then_mtime(tmp_path):
+    p = write_wav(tmp_path / "20241215_143000.wav", np.concatenate([tone(2), silence(1)]))
+    end = datetime(2024, 12, 20, 9, 0, 3).timestamp()
+    os.utime(p, (end, end))
+    rt = recording_time(p, 3.0, meta={"creation_time": "2024-12-01 08:00:00"}, now=NOW)
+    assert (rt.start, rt.source) == (datetime(2024, 12, 1, 8, 0), "metadata")
+    rt = recording_time(p, 3.0, meta={}, now=NOW)
+    assert (rt.start, rt.source) == (datetime(2024, 12, 15, 14, 30), "filename")
+    q = p.rename(tmp_path / "meeting.wav")
+    rt = recording_time(q, 3.0, meta={}, now=NOW)
+    assert (rt.start, rt.source, rt.estimated) == (datetime(2024, 12, 20, 9, 0), "mtime", True)
+
+
+def test_m4a_creation_time_is_read(tmp_path):
+    av = pytest.importorskip("av")
+    path = tmp_path / "voice.m4a"
+    with av.open(str(path), "w", format="mp4") as c:
+        c.metadata["creation_time"] = "2024-12-15T05:30:00.000000Z"
+        st = c.add_stream("aac", rate=16000, layout="mono")
+        for i in range(20):
+            frame = av.AudioFrame.from_ndarray(np.zeros((1, 1024), dtype=np.float32), format="fltp", layout="mono")
+            frame.sample_rate = 16000
+            frame.pts = i * 1024
+            for pkt in st.encode(frame):
+                c.mux(pkt)
+        for pkt in st.encode(None):
+            c.mux(pkt)
+    rt = recording_time(path, 1.3, now=NOW)
+    assert rt.source == "metadata"
+    assert rt.start == parse_meta_time("2024-12-15T05:30:00Z")
+
+
+def _file(tmp_path, name, end):
+    p = write_wav(tmp_path / name, np.concatenate([silence(1), tone(2), silence(2)]))
+    ts = end.timestamp()
+    os.utime(p, (ts, ts))
+    return p
+
+
+def test_calendar_and_fixing_the_time(make_engine, tmp_path):
+    e = make_engine()
+    a = e.add_file(str(_file(tmp_path, "a.wav", datetime(2024, 12, 15, 10, 0, 5))), wait=True)
+    b = e.add_file(str(_file(tmp_path, "20241130_235959.wav", datetime(2024, 12, 20, 0, 0))), wait=True)
+    # 11/30 23:59:59 から 5 秒の録音は月をまたぐので両方の月に出る
+    dec = e.calendar(2024, 12)
+    assert [x["id"] for x in dec] == [b["record_id"], a["record_id"]]
+    nov = e.calendar(2024, 11)
+    assert [x["id"] for x in nov] == [b["record_id"]] and nov[0]["recorded"]["source"] == "filename"
+    # 手で直す: 発話の時刻・ファイル・カレンダーが変わる
+    d = e.set_recorded_at(a["record_id"], "2024-12-01T09:00")
+    assert d["recorded"]["source"] == "manual" and d["recorded"]["start"] == "2024-12-01T09:00:00"
+    assert d["utterances"][0]["time"] == "09:00:00"
+    full = (Path(d["folder"]) / "full.txt").read_text(encoding="utf-8")
+    assert "09:00:00" in full or "09:00" in full
+    assert "2024-12-01T09:00:00" in [x["recorded"]["start"] for x in e.calendar(2024, 12)]
+    # 空にすると不明（処理した日時で表示）。発話は再生位置に戻る
+    d = e.set_recorded_at(a["record_id"], None)
+    assert d["recorded"]["source"] == "processed" and d["utterances"][0]["time"] == "00:00:00"
+    with pytest.raises(ValueError):
+        e.set_recorded_at(a["record_id"], "あした")
+
+
+def test_live_record_cannot_be_redated(make_engine):
+    from conftest import manual_clock  # noqa: F401
+
+    e = make_engine()
+    rec = e.store.create_record(name="ライブ", kind="live", folder=e.root / "x", interval_sec=60, settings={})
+    e.store.update_record(rec.id, anchors=[[0.0, "2024-12-15T10:00:00"]], position=600.0)
+    item = e.history_item(e.store.record(rec.id))
+    assert item["recorded"] == {"start": "2024-12-15T10:00:00", "end": "2024-12-15T10:10:00", "source": "live",
+                                "label": "ライブで記録", "estimated": False}
+    with pytest.raises(ValueError, match="ライブ"):
+        e.set_recorded_at(rec.id, "2024-12-01T09:00")

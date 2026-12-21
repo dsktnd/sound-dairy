@@ -117,7 +117,7 @@ class RecordPipeline:
         return w.isoformat(timespec="seconds") if w else None
 
     def time_label(self, t: float) -> str:
-        w = self.record.wall_for(t) if self.record.kind == "live" else None
+        w = self.record.wall_for(t)
         if w:
             return w.strftime("%H:%M:%S")
         from .output import fmt_pos

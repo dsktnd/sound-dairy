@@ -127,7 +127,22 @@
 
   <!-- 履歴 -->
   <section id="tab-history" class="tab">
-    <div class="history">
+    <div class="history-views" role="tablist">
+      <button type="button" id="view-list" class="active" aria-pressed="true">一覧</button>
+      <button type="button" id="view-cal" aria-pressed="false">カレンダー</button>
+    </div>
+    <div class="history" id="history-wrap">
+      <div class="panel cal-pane" id="cal-pane" hidden>
+        <div class="cal-head">
+          <button type="button" id="cal-prev" aria-label="前の月">‹</button>
+          <h2 id="cal-title"></h2>
+          <button type="button" id="cal-next" aria-label="次の月">›</button>
+          <button type="button" id="cal-today" class="small">今月</button>
+          <span class="cal-legend"><span class="chip live">ライブ</span><span class="chip file">ファイル</span>
+            <span class="chip file estimated">≈ 推定・不明</span></span>
+        </div>
+        <div class="cal-grid" id="cal-grid"></div>
+      </div>
       <div class="panel list-pane">
         <input id="history-q" type="search" placeholder="記録名・本文で検索">
         <ul id="history-list" class="list"></ul>

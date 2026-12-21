@@ -65,17 +65,18 @@ class RecordWriter:
     # --- 表示用の時刻 ---
     @staticmethod
     def time_label(rec: Record, u) -> str:
-        """ライブは実際の時刻、ファイルは元音声の再生位置。"""
-        if rec.kind == "live" and u["wall_start"]:
+        """実際の時刻（ライブと、録音日時が分かったファイル）。分からなければ元音声の再生位置。"""
+        if u["wall_start"]:
             return datetime.fromisoformat(u["wall_start"]).strftime("%H:%M:%S")
         return fmt_pos(u["t_start"])
 
     @staticmethod
     def section_range(rec: Record, t0: float, t1: float) -> str:
-        if rec.kind == "live":
-            w0, w1 = rec.wall_for(t0), rec.wall_for(t1)
-            if w0 and w1:
-                return f"{w0:%Y-%m-%d}　{w0:%H:%M}～{w1:%H:%M}"
+        w0, w1 = rec.wall_for(t0), rec.wall_for(t1)
+        if w0 and w1:
+            span = f"{w0:%Y-%m-%d}　{w0:%H:%M}～{w1:%H:%M}"
+            # ファイルは元音声で探せるよう再生位置も添える
+            return span if rec.kind == "live" else f"{span}（再生位置 {fmt_pos(t0)}～{fmt_pos(t1)}）"
         return f"{fmt_pos(t0)}～{fmt_pos(t1)}"
 
     def header(self, rec: Record, idx: int, t0: float, t1: float, suffix: str = "") -> str:

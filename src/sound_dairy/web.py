@@ -53,7 +53,7 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' 
 PASS_THROUGH = {
     "set_direction", "mute", "check_file", "file_queue", "history", "retranslate", "rerun_summary",
     "export", "delete_preview", "delete", "record", "settings_get", "settings_set", "models",
-    "models_import", "models_reload", "status", "rename_speakers",
+    "models_import", "models_reload", "status", "rename_speakers", "calendar", "set_recorded_at",
 }
 
 
@@ -631,8 +631,15 @@ def make_handler(app: WebApp, token: str, allowed_hosts: set):
                     self._json(HTTPStatus.OK, {"ok": True, "result": result})
                     return
                 if url.path == "/api/upload":
-                    name = parse_qs(url.query).get("name", ["audio"])[0]
+                    qs = parse_qs(url.query)
+                    name = qs.get("name", ["audio"])[0]
                     path = app.save_upload(name, self.rfile, length)
+                    try:  # 元のファイルの更新日時（ミリ秒）を付け直す。録音日時の推定に使う
+                        mtime = int(qs.get("mtime", ["0"])[0]) / 1000
+                        if mtime > 0:
+                            os.utime(path, (mtime, mtime))
+                    except (ValueError, OSError, OverflowError):
+                        pass
                     self._json(HTTPStatus.OK, {"ok": True, "result": {"path": str(path)}})
                     return
                 self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "見つかりません"})

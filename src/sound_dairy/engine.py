@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -283,10 +283,13 @@ class Engine:
         info = probe(Path(path))  # 対応外・破損はここで理由を返す（元ファイルは変更しない）
         if not 0 <= int(speakers) <= 20:
             raise ValueError("話者の人数は 0（自動）～20 で指定してください")
+        from .recdate import recording_time
+
+        rt = recording_time(info.path, info.duration)
         req = {"id": uuid.uuid4().hex[:12], "info": info, "name": name or info.path.stem,
                "direction": direction or self.settings.file_direction,
                "diarize": self.settings.diarize_files if diarize is None else bool(diarize),
-               "speakers": int(speakers)}
+               "speakers": int(speakers), "recorded": rt.as_dict() if rt else None}
         self.check_models([req["direction"]])
         with self._lock:
             busy_live = self.live is not None and self.live.state not in ("stopped",)
@@ -302,8 +305,13 @@ class Engine:
 
     def _run_file(self, req: dict, wait: bool) -> Optional[dict]:
         info: AudioInfo = req["info"]
-        rec = self._new_record(req["name"] or info.path.stem, "file", {"direction": req["direction"]},
-                               source_path=str(info.path.resolve()))
+        extra = {"direction": req["direction"]}
+        if req.get("recorded"):
+            extra["recorded"] = req["recorded"]
+        rec = self._new_record(req["name"] or info.path.stem, "file", extra, source_path=str(info.path.resolve()))
+        if req.get("recorded"):  # 録音日時が分かれば、発話の時刻を実際の時刻で表示する
+            rec.anchors = [[0.0, req["recorded"]["start"]]]
+            self.store.update_record(rec.id, anchors=rec.anchors)
         job = FileJob(self._pipeline(rec, {"file": req["direction"]}), info, self._vad_factory(), self.settings.vad,
                       diarizer_factory=self._diarizer_factory_for(req), num_speakers=req.get("speakers", 0),
                       diarize_threshold=self.settings.diarize_threshold, job_id=req.get("id"))
@@ -471,6 +479,73 @@ class Engine:
         self.writer.rewrite_all(rec.id)
         return self.record_detail(rec.id)
 
+    # --- 録音日時・カレンダー ---
+    def set_recorded_at(self, record_id: str, start: Optional[str]) -> dict:
+        """ファイルの記録の録音開始日時を直す（空なら「不明」に戻す）。発話の時刻とファイルも直す。"""
+        rec = self.store.record(record_id)
+        if rec.kind != "file":
+            raise ValueError("ライブ記録の日時は記録した時刻のままです（変更できません）")
+        settings = dict(rec.settings)
+        if start:
+            try:
+                dt = datetime.fromisoformat(str(start).strip())
+            except ValueError:
+                raise ValueError("日時は「2024-12-15T14:30」の形で指定してください") from None
+            if dt.tzinfo is not None:
+                dt = dt.astimezone().replace(tzinfo=None)
+            if not datetime(1990, 1, 1) <= dt <= datetime.now() + timedelta(days=1):
+                raise ValueError("録音日時が範囲外です")
+            from .recdate import RecordingTime
+
+            info = RecordingTime(dt.replace(microsecond=0), "manual").as_dict()
+            settings["recorded"] = info
+            anchors = [[0.0, info["start"]]]
+        else:
+            settings.pop("recorded", None)
+            anchors = []
+        self.store.update_record(rec.id, anchors=anchors, settings_json=json.dumps(settings, ensure_ascii=False))
+        rec = self.store.record(rec.id)
+        self.store.set_wall_starts(rec.id, {u["id"]: (w.isoformat(timespec="seconds") if (w := rec.wall_for(u["t_start"]))
+                                                      else None) for u in self.store.utterances(rec.id)})
+        self.writer.rewrite_all(rec.id)
+        return self.record_detail(rec.id)
+
+    def recorded_span(self, rec) -> dict:
+        """記録の開始・終了の日時と、その出どころ（カレンダー・履歴の表示用）。"""
+        length = rec.duration if rec.duration else rec.position
+        if rec.anchors:
+            start = rec.wall_for(0.0) or datetime.fromisoformat(rec.anchors[0][1])
+            end = rec.wall_for(length or 0.0) or start
+            if rec.kind == "live":
+                source, label, estimated = "live", "ライブで記録", False
+            else:
+                r = rec.settings.get("recorded") or {}
+                source, label, estimated = r.get("source", "metadata"), r.get("label", ""), bool(r.get("estimated"))
+        else:
+            start = datetime.fromisoformat(rec.created_at)
+            end = start + timedelta(seconds=length or 0.0)
+            source, label, estimated = "processed", "録音日時が不明のため、処理した日時", True
+        return {"start": start.isoformat(timespec="seconds"), "end": end.isoformat(timespec="seconds"),
+                "source": source, "label": label, "estimated": estimated}
+
+    def history_item(self, rec) -> dict:
+        return {"id": rec.id, "name": rec.name, "kind": rec.kind, "created_at": rec.created_at,
+                "status": rec.status, "folder": rec.folder, "duration": rec.duration or rec.position,
+                "recorded": self.recorded_span(rec)}
+
+    def calendar(self, year: int, month: int) -> List[dict]:
+        """その月に録音した（ライブで記録した）記録。録音日時の古い順。"""
+        first = datetime(int(year), int(month), 1)
+        nxt = datetime(first.year + (first.month == 12), first.month % 12 + 1, 1)
+        items = []
+        for rec in self.store.records(limit=1_000_000):
+            item = self.history_item(rec)
+            start = datetime.fromisoformat(item["recorded"]["start"])
+            end = datetime.fromisoformat(item["recorded"]["end"])
+            if start < nxt and end >= first:
+                items.append(item)
+        return sorted(items, key=lambda x: x["recorded"]["start"])
+
     # --- 画面用 ---
     def record_detail(self, record_id: str) -> dict:
         """履歴画面（UI-03）用。区間ごとの本文・対訳・要約をまとめて返す。"""
@@ -481,6 +556,7 @@ class Engine:
             "id": rec.id, "name": rec.name, "kind": rec.kind, "status": rec.status,
             "created_at": rec.created_at, "folder": rec.folder, "message": rec.message,
             "source_path": rec.source_path, "duration": rec.duration,
+            "recorded": self.recorded_span(rec),
             "speakers": sorted({u["speaker"] for u in utts if u["speaker"]}),
             "speaker_names": rec.settings.get("speaker_names", {}),
             "sections": [{
@@ -645,8 +721,11 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
     if cmd == "file_queue":
         return engine.file_queue()
     if cmd == "history":
-        return [{"id": r.id, "name": r.name, "kind": r.kind, "created_at": r.created_at,
-                 "status": r.status, "folder": r.folder} for r in engine.store.records(m.get("query"))]
+        return [engine.history_item(r) for r in engine.store.records(m.get("query"))]
+    if cmd == "calendar":
+        return engine.calendar(m["year"], m["month"])
+    if cmd == "set_recorded_at":
+        return engine.set_recorded_at(m["record_id"], m.get("start"))
     if cmd == "retranslate":
         return engine.retranslate(m["utterance_id"], m.get("language"), m.get("text"))
     if cmd == "rerun_summary":

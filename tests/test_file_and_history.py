@@ -4,8 +4,10 @@ import base64
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +29,10 @@ def meeting_wav(tmp_path) -> Path:
         silence(10), tone(2), silence(47.5), tone(2), silence(58.5),
         tone(2), silence(78), tone(2, EN_AMP), silence(8),
     ])
-    return write_wav(tmp_path / "meeting.wav", audio)
+    path = write_wav(tmp_path / "meeting.wav", audio)
+    end = datetime(2024, 12, 15, 14, 33, 30).timestamp()  # 更新日時 = 録音の終わり → 14:30:00 開始
+    os.utime(path, (end, end))
+    return path
 
 
 def test_file_sections_and_outputs(make_engine, tmp_path):
@@ -47,8 +52,12 @@ def test_file_sections_and_outputs(make_engine, tmp_path):
     names = sorted(p.name for p in folder.iterdir())
     assert "002_transcript.md" not in names and "full.txt" in names
     head = (folder / "003_transcript.md").read_text(encoding="utf-8").splitlines()[0]
-    assert head == "meeting　｜　区間 03　｜　00:02:00～00:03:00"  # ファイルは再生位置で表示
-    assert "[00:02:00] 音声　" in (folder / "003_transcript.md").read_text(encoding="utf-8")
+    # 録音日時（ここではファイルの更新日時から推定）が分かれば実際の時刻、再生位置も添える
+    assert head == "meeting　｜　区間 03　｜　2024-12-15　14:32～14:33（再生位置 00:02:00～00:03:00）"
+    assert "[14:32:00] 音声　" in (folder / "003_transcript.md").read_text(encoding="utf-8")
+    assert e.record_detail(rid)["recorded"] == {"start": "2024-12-15T14:30:00", "end": "2024-12-15T14:33:30",
+                                                "source": "mtime", "label": "ファイルの更新日時から推定",
+                                                "estimated": True}
     assert e.summaries.wait_idle(5)
     assert {p.name for p in folder.glob("*_summary.md")} == {"001_summary.md", "003_summary.md", "004_summary.md"}
     assert sha(wav) == before  # 元ファイルは変更しない
@@ -212,11 +221,13 @@ def test_serve_protocol(tmp_path):
 def test_record_detail_and_settings(make_engine, tmp_path):
     e = make_engine()
     wav = write_wav(tmp_path / "a.wav", np.concatenate([silence(1), tone(2), silence(2)]))
+    end = datetime(2024, 12, 15, 10, 0, 5).timestamp()
+    os.utime(wav, (end, end))
     r = e.add_file(str(wav), wait=True)
     e.summaries.wait_idle(5)
     d = e.record_detail(r["record_id"])
     assert d["sections"][0]["summary"]["要点"] and d["utterances"][0]["translation"]
-    assert d["utterances"][0]["time"] == "00:00:00"  # 0.992 秒開始（フレーム単位）
+    assert d["utterances"][0]["time"] == "10:00:00"  # 録音 10:00:00 開始 + 0.992 秒（フレーム単位）
     s = e.update_settings({"interval_min": 30, "vad.start_threshold": 0.5, "mic_direction": "ja-en"})
     assert s["interval_min"] == 30 and s["vad"]["start_threshold"] == 0.5
     with pytest.raises(ValueError):

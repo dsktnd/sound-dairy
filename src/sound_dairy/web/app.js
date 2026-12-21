@@ -23,7 +23,8 @@ async function api(cmd, args = {}) {
 function upload(file, onProgress) {
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
-    x.open("POST", "/api/upload?name=" + encodeURIComponent(file.name));
+    // 更新日時も送る（受け取ったファイルに付け直し、録音日時の推定に使う）
+    x.open("POST", "/api/upload?name=" + encodeURIComponent(file.name) + (file.lastModified ? "&mtime=" + file.lastModified : ""));
     x.setRequestHeader("X-Token", TOKEN);
     x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
     x.onload = () => {
@@ -425,15 +426,116 @@ const STATUS_LABELS = { running: "記録中", paused: "一時停止", processing
                         interrupted: "中断", incomplete: "未完了" };
 let historyTimer;
 $("history-q").addEventListener("input", () => { clearTimeout(historyTimer); historyTimer = setTimeout(loadHistory, 300); });
+// 録音日時の表示（推定・不明は「≈」を付ける）
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const hm = (iso) => (iso || "").slice(11, 16);
+function recordedText(rc, withSource) {
+  if (!rc) return "";
+  const s = (rc.start || "").replace("T", " ").slice(0, 16);
+  const e = rc.end && rc.end.slice(0, 10) === rc.start.slice(0, 10) ? hm(rc.end) : (rc.end || "").replace("T", " ").slice(0, 16);
+  return `${rc.estimated ? "≈ " : ""}${s}${e && e !== hm(rc.start) ? "～" + e : ""}` + (withSource && rc.label ? `（${rc.label}）` : "");
+}
 async function loadHistory() {
   const list = await api("history", { query: $("history-q").value.trim() || null });
+  state.historyList = list;
   $("history-list").replaceChildren(...(list.length ? list.map((r) =>
     el("li", { class: r.id === state.historySelected ? "active" : null, onclick: () => showRecord(r.id) },
       el("div", {}, r.name),
-      el("div", { class: "meta" }, `${(r.created_at || "").replace("T", " ")}　${r.kind === "live" ? "ライブ" : "ファイル"}　${STATUS_LABELS[r.status] || r.status}`)))
+      el("div", { class: "meta" }, `${recordedText(r.recorded) || (r.created_at || "").replace("T", " ")}　${r.kind === "live" ? "ライブ" : "ファイル"}　${STATUS_LABELS[r.status] || r.status}`)))
     : [el("li", { class: "muted" }, "記録はまだありません")]));
+  if (state.historyView === "cal") await loadCalendar();
 }
 tabLoaders.history = () => guarded(loadHistory);
+
+// --- カレンダー（録音した日で表示） ---
+state.historyView = localStorage.getItem("historyView") === "cal" ? "cal" : "list";
+state.calMonth = null; // Date（その月の 1 日）
+function setHistoryView(v, load = true) {
+  state.historyView = v;
+  localStorage.setItem("historyView", v);
+  $("view-list").classList.toggle("active", v === "list");
+  $("view-cal").classList.toggle("active", v === "cal");
+  $("view-list").setAttribute("aria-pressed", String(v === "list"));
+  $("view-cal").setAttribute("aria-pressed", String(v === "cal"));
+  $("history-wrap").classList.toggle("cal", v === "cal");
+  $("cal-pane").hidden = v !== "cal";
+  if (v === "cal" && load) guarded(loadCalendar);
+}
+setHistoryView(state.historyView, false);
+$("view-list").addEventListener("click", () => setHistoryView("list"));
+$("view-cal").addEventListener("click", () => setHistoryView("cal"));
+const shiftMonth = (n) => { const m = state.calMonth; state.calMonth = new Date(m.getFullYear(), m.getMonth() + n, 1); guarded(loadCalendar); };
+$("cal-prev").addEventListener("click", () => shiftMonth(-1));
+$("cal-next").addEventListener("click", () => shiftMonth(1));
+$("cal-today").addEventListener("click", () => { const n = new Date(); state.calMonth = new Date(n.getFullYear(), n.getMonth(), 1); guarded(loadCalendar); });
+async function loadCalendar() {
+  if (!state.calMonth) { // 初めては、いちばん新しい記録の月（なければ今月）
+    const latest = (state.historyList || []).map((r) => r.recorded?.start).filter(Boolean).sort().pop();
+    const base = latest ? new Date(latest) : new Date();
+    state.calMonth = new Date(base.getFullYear(), base.getMonth(), 1);
+  }
+  const m = state.calMonth;
+  const items = await api("calendar", { year: m.getFullYear(), month: m.getMonth() + 1 });
+  $("cal-title").textContent = `${m.getFullYear()}年${m.getMonth() + 1}月`;
+  const byDay = new Map();
+  for (const r of items) {
+    const day = r.recorded.start.slice(0, 10);
+    if (!byDay.has(day)) byDay.set(day, []);
+    byDay.get(day).push(r);
+  }
+  const today = ymd(new Date());
+  const start = new Date(m.getFullYear(), m.getMonth(), 1 - m.getDay()); // 日曜はじまり
+  const cells = ["日", "月", "火", "水", "木", "金", "土"].map((w, i) => el("div", { class: `cal-dow w${i}` }, w));
+  for (let i = 0; i < 42; i++) {
+    const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+    if (i >= 35 && d.getMonth() !== m.getMonth()) break; // 5 週で収まる月は 6 週目を出さない
+    const key = ymd(d);
+    const recs = byDay.get(key) || [];
+    cells.push(el("div", { class: ["cal-day", `w${d.getDay()}`, d.getMonth() !== m.getMonth() ? "other" : "",
+                                   key === today ? "today" : "", recs.length ? "has" : ""].filter(Boolean).join(" ") },
+      el("div", { class: "num" }, String(d.getDate()), recs.length > 1 ? el("span", { class: "count" }, `${recs.length}件`) : null),
+      ...recs.map((r) => el("button", {
+        type: "button",
+        class: `chip ${r.kind}${r.recorded.estimated ? " estimated" : ""}${r.id === state.historySelected ? " active" : ""}`,
+        title: `${r.name}\n${recordedText(r.recorded, true)}`,
+        onclick: () => guarded(async () => {
+          await showRecord(r.id);
+          $("history-detail").scrollIntoView({ behavior: "smooth", block: "start" });
+        }),
+      }, el("span", { class: "t" }, (r.recorded.estimated ? "≈" : "") + hm(r.recorded.start)), " ", r.name))));
+  }
+  $("cal-grid").replaceChildren(...cells);
+  if (!items.length) $("cal-grid").append(el("p", { class: "muted cal-empty" }, "この月の記録はありません"));
+}
+
+// 録音日時（ファイルの記録は直せる）
+function recordedLine(d) {
+  const rc = d.recorded;
+  if (!rc) return null;
+  const line = el("div", { class: "recorded" });
+  const show = () => {
+    const text = rc.source === "processed" ? `録音日時: 不明（処理した日時 ${recordedText({ ...rc, estimated: false })} で表示）`
+                                            : `録音: ${recordedText(rc)}　`;
+    line.replaceChildren(el("span", {}, text),
+      rc.source !== "processed" ? el("span", { class: "muted" }, `${rc.label}${rc.estimated && !rc.label.includes("推定") ? "（推定）" : ""}`) : null,
+      d.kind === "file" ? el("button", { class: "small", onclick: edit }, "日時を直す") : null);
+  };
+  const edit = () => {
+    const input = el("input", { type: "datetime-local", step: "1", value: rc.source === "processed" ? "" : rc.start });
+    const save = async (value) => guarded(async () => {
+      await api("set_recorded_at", { record_id: d.id, start: value });
+      toast(value ? "録音日時を保存し、ファイルを出力し直しました" : "録音日時を「不明」にしました");
+      showRecord(d.id);
+    });
+    line.replaceChildren(el("span", {}, "録音の開始: "), input,
+      el("button", { class: "small primary", onclick: () => input.value ? save(input.value) : toast("日時を入力してください") }, "保存"),
+      el("button", { class: "small", onclick: () => save(null) }, "不明にする"),
+      el("button", { class: "small", onclick: show }, "やめる"));
+    input.focus();
+  };
+  show();
+  return line;
+}
 
 function renderSummary(sec) {
   const box = el("div", { class: "summary" });
@@ -477,8 +579,9 @@ async function showRecord(id) {
   const act = (label, fn, cls) => el("button", { class: cls || null, onclick: () => guarded(fn) }, label);
   const header = el("div", {},
     el("h2", {}, d.name),
-    el("p", { class: "muted" }, `${(d.created_at || "").replace("T", " ")}　${STATUS_LABELS[d.status] || d.status}` +
-      (d.message ? `　${d.message}` : "")),
+    recordedLine(d),
+    el("p", { class: "muted" }, `${d.kind === "live" ? "ライブ" : "ファイル"}　${STATUS_LABELS[d.status] || d.status}` +
+      `　処理: ${(d.created_at || "").replace("T", " ")}` + (d.message ? `　${d.message}` : "")),
     el("div", { class: "buttons" },
       act("フォルダーを開く", () => api("open_folder", { record_id: id })),
       act("ファイルを出力し直す", async () => { await api("export", { record_id: id }); toast("出力し直しました"); }),

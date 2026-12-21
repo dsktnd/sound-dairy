@@ -289,3 +289,22 @@ def test_stop_during_device_open_releases_capture(web):
             release.set()
         assert start.result()["record_id"] == stop.result()["record_id"]
     assert not app.captures and FakeCapture.opened[0].stopped
+
+
+def test_upload_keeps_file_time_for_recording_date(web, tmp_path):
+    from datetime import datetime
+
+    app, server, events = web
+    wav = write_wav(tmp_path / "a.wav", np.concatenate([silence(1), tone(2), silence(1)]))
+    end_ms = int(datetime(2024, 12, 15, 14, 30, 4).timestamp() * 1000)
+    status, j, _ = request(server, "POST", f"/api/upload?name=voice.wav&mtime={end_ms}", wav.read_bytes(),
+                           headers={"Content-Type": "application/octet-stream"})
+    assert status == 200 and j["ok"]
+    assert cmd(server, "add_file", path=j["result"]["path"], name="会議", direction="off-ja")["ok"]
+    done = wait_for(events, lambda e: e["type"] == "record_finished")
+    rec = cmd(server, "record", record_id=done["record_id"])["result"]
+    assert rec["recorded"]["start"] == "2024-12-15T14:30:00" and rec["recorded"]["source"] == "mtime"
+    cal = cmd(server, "calendar", year=2024, month=12)["result"]
+    assert [x["id"] for x in cal] == [done["record_id"]]
+    rec = cmd(server, "set_recorded_at", record_id=done["record_id"], start="2024-12-14T09:00:00")["result"]
+    assert rec["recorded"]["source"] == "manual"

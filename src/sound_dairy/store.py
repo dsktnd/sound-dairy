@@ -204,6 +204,12 @@ class Store:
             rows = self._q("SELECT * FROM records ORDER BY created_at DESC LIMIT ?", (limit,))
         return [Record.from_row(r) for r in rows]
 
+    def set_wall_starts(self, record_id: str, walls: Dict[str, Optional[str]]) -> None:
+        """発話の実日時をまとめて書き換える（録音日時を直したとき）。"""
+        with self.tx() as db:
+            db.executemany("UPDATE utterances SET wall_start=? WHERE id=? AND record_id=?",
+                           [(w, uid, record_id) for uid, w in walls.items()])
+
     def delete_record(self, record_id: str) -> None:
         with self.tx() as db:
             db.execute("DELETE FROM records WHERE id=?", (record_id,))
