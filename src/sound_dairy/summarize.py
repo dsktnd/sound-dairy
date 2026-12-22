@@ -126,6 +126,8 @@ class SummaryService:
         self._llm: Optional[LLM] = None
         self._wake = threading.Event()
         self._held = threading.Event()  # set の間は保留
+        self._holds: set = set()  # 保留の理由（live / file / regroup）。すべてなくなったら再開
+        self._hold_lock = threading.Lock()
         self._stop = threading.Event()
         self._idle = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -144,7 +146,13 @@ class SummaryService:
     def kick(self) -> None:
         self._wake.set()
 
-    def hold(self, on: bool, reason: str = "") -> None:
+    def hold(self, on: bool, reason: str = "", key: str = "live") -> None:
+        with self._hold_lock:
+            (self._holds.add if on else self._holds.discard)(key)
+            on = bool(self._holds)
+            self._apply_hold(on, reason)
+
+    def _apply_hold(self, on: bool, reason: str) -> None:
         if on and not self._held.is_set():
             self._held.set()
             self.emit({"type": "summary_held", "reason": reason})

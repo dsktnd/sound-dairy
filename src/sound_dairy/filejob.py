@@ -48,6 +48,7 @@ class FileJob:
         self.result: Optional[dict] = None
         self.diarizer_factory = diarizer_factory
         self.job_id = job_id
+        self.on_hold: Callable[[], None] = lambda: None  # 保留・再開したとき
         self.num_speakers = num_speakers
         self.max_speakers = max_speakers
         self.on_turns = on_turns  # 続きから処理するとき、前半の発話にも同じ話者番号を付け直す
@@ -62,6 +63,7 @@ class FileJob:
     def hold(self) -> None:
         if self._run_ok.is_set() and not self._cancel.is_set():
             self._run_ok.clear()
+            self.on_hold()
             self.pipeline.store.update_record(self.pipeline.record.id, status="held")
             self.emit({"type": "file_held", "record_id": self.pipeline.record.id,
                        "position": round(self.position, 1), "status": "ライブ中のため保留"})
@@ -71,6 +73,11 @@ class FileJob:
             self.pipeline.store.update_record(self.pipeline.record.id, status="processing")
             self.emit({"type": "file_resumed", "record_id": self.pipeline.record.id})
             self._run_ok.set()
+            self.on_hold()
+
+    @property
+    def held(self) -> bool:
+        return not self._run_ok.is_set()
 
     # --- 処理 ---
     def _on_chunk(self, chunk: Chunk) -> None:
@@ -122,7 +129,7 @@ class FileJob:
                 return False
             n = len({x.speaker for x in turns})
             diag.write(f"話者分離: {n} 人、{len(turns)} 区切り、{len(audio) / SAMPLE_RATE:.0f} 秒の音声を "
-                       f"{time.monotonic() - t0:.1f} 秒で処理")
+                       f"{time.monotonic() - t0:.1f} 秒で処理 {getattr(diarizer, 'timing', '')}")
         except Exception as e:  # noqa: BLE001
             diag.error(f"話者分離に失敗: {type(e).__name__}: {e}")
             self.emit({"type": "status", "message": f"話者を分けられませんでした（本文は作成します）: {e}"})

@@ -1,6 +1,7 @@
 """話者分離（ファイルの文字起こし用）。音声全体から「いつ・誰が」話したかを求め、発話に話者を付ける。
 
-sherpa-onnx の話者分離を使う（すべて PC 内で処理）。
+すべて PC 内で処理する。sherpa-onnx の話者分離（10 秒の窓を 1 秒ずつずらす）は同じ声を約 10 回解析して遅いため、
+同じモデルを使い、窓を 2.5 秒ずつずらして、声の特徴は複数のスレッドで求める。
 - 区切り: pyannote segmentation 3.0（MIT）。話者が切り替わる位置を見つける
 - 声の特徴: 3D-Speaker CAM++（Apache-2.0）。区切った部分の声を数値にして、近いものをまとめる
 話者は登場順に 1, 2, 3… と番号を付ける。人数は自動で推定するか、人数または上限を指定できる。
@@ -11,6 +12,9 @@ sherpa-onnx の話者分離を使う（すべて PC 内で処理）。
 from __future__ import annotations
 
 import os
+import queue
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
@@ -20,6 +24,13 @@ import numpy as np
 DIAR_FOLDER = "speaker-diarization"  # models_dir 内の保存名
 SEGMENTATION_FILE = "segmentation.onnx"
 EMBEDDING_FILE = "embedding.onnx"
+RATE = 16000
+WINDOW = 10 * RATE  # 区切りのモデルに 1 回で渡す長さ
+HOP = 40000  # 窓をずらす幅（2.5 秒）。広げるほど速いが、5 秒では話者の境目がずれやすい
+FRAME = 270  # 区切りのモデルの 1 コマ（サンプル数）
+# モデルの出力 7 種類（0 人、1 人 ×3、2 人同時 ×3）→ 窓の中の話者 3 人それぞれが話しているか
+POWERSET = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]], dtype=np.uint8)
+MIN_ON, MIN_OFF = 0.3, 0.5  # これより短い発話は捨て、短い間はつなぐ（秒）
 DEFAULT_THRESHOLD = 0.5  # 大きいほど話者をまとめる（少なく数える）
 MERGE_SIMILARITY = 0.65  # 話者全体の声の近さ（コサイン類似度）がこれ以上なら同じ人とみなす
 
@@ -155,91 +166,228 @@ def solo_parts(turns: Sequence[SpeakerTurn]) -> Dict[int, List[tuple]]:
     return out
 
 
+class _Cancelled(Exception):
+    pass
+
+
+def _runs(mask: np.ndarray) -> np.ndarray:
+    """True が続く範囲の (開始, 終了) の並び。"""
+    return np.flatnonzero(np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))).reshape(-1, 2)
+
+
+@dataclass
+class _Piece:
+    """1 つの窓の中の、1 人分の声。"""
+    window: int
+    local: int  # 窓の中の話者（0～2）
+    parts: List[tuple]  # 1 人だけで話している範囲（サンプル）
+    seconds: float
+    voice: Optional[np.ndarray] = None
+
+
 class SpeakerDiarizer:
     def __init__(self, folder: Path, threads: int = 0):
         try:
+            import onnxruntime
             import sherpa_onnx
         except ImportError as e:  # pragma: no cover
-            raise RuntimeError("話者分離には sherpa-onnx が必要です") from e
+            raise RuntimeError("話者分離には sherpa-onnx と onnxruntime が必要です") from e
         files = model_files(folder)
         missing = [str(p) for p in files.values() if not p.is_file()]
         if missing:
             raise FileNotFoundError("話者分離のモデルがありません: " + ", ".join(missing))
         self._so = sherpa_onnx
         self.files = files
-        self.threads = threads or max(1, min(4, (os.cpu_count() or 4) - 1))
+        self.threads = threads or max(1, min(6, (os.cpu_count() or 4) - 1))
+        opts = onnxruntime.SessionOptions()
+        opts.intra_op_num_threads = min(4, self.threads)
+        self._seg = onnxruntime.InferenceSession(str(files["segmentation"]), opts, providers=["CPUExecutionProvider"])
+        self.timing: Dict[str, float] = {}  # 段階ごとの時間（診断ログ用）
 
-    def _make(self, num_speakers: int, threshold: float):
-        so = self._so
-        cfg = so.OfflineSpeakerDiarizationConfig(
-            segmentation=so.OfflineSpeakerSegmentationModelConfig(
-                pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(self.files["segmentation"])),
-                num_threads=self.threads),
-            embedding=so.SpeakerEmbeddingExtractorConfig(model=str(self.files["embedding"]), num_threads=self.threads),
-            clustering=so.FastClusteringConfig(num_clusters=num_speakers if num_speakers > 0 else -1,
-                                               threshold=threshold),
-            min_duration_on=0.3, min_duration_off=0.5)
-        if not cfg.validate():
-            raise RuntimeError("話者分離の設定が正しくありません")
-        return so.OfflineSpeakerDiarization(cfg)
+    # --- 声の特徴 ---
+    def _embed_all(self, audio: np.ndarray, jobs: Sequence[List[tuple]], step: Callable[[float], None]):
+        """範囲の並び（サンプル）ごとの声の特徴。短すぎて求められないものは None。
+        1 スレッドの抽出器を並べて動かす（1 つをスレッドで分けるより速い）。"""
+        so, n = self._so, max(1, min(self.threads, len(jobs)))
+        cfg = so.SpeakerEmbeddingExtractorConfig(model=str(self.files["embedding"]), num_threads=1)
+        extractors: "queue.SimpleQueue" = queue.SimpleQueue()
 
-    def _voices(self, audio: np.ndarray, turns: Sequence[SpeakerTurn], stop: Callable[[], bool]):
+        def one(parts):
+            if not parts:
+                return None
+            try:
+                ex = extractors.get_nowait()
+            except queue.Empty:
+                ex = so.SpeakerEmbeddingExtractor(cfg)
+            try:
+                st = ex.create_stream()
+                st.accept_waveform(RATE, np.concatenate([audio[a:b] for a, b in parts]))
+                st.input_finished()
+                if not ex.is_ready(st):
+                    return None
+                v = np.asarray(ex.compute(st), dtype=np.float64)
+                norm = np.linalg.norm(v)
+                return v / norm if norm > 0 else None
+            finally:
+                extractors.put(ex)
+
+        out: list = []
+        with ThreadPoolExecutor(n, thread_name_prefix="diarize") as pool:
+            for i in range(0, len(jobs), n * 4):  # 少しずつ渡し、合間に中止・保留を確かめる
+                step(i / len(jobs))
+                out += pool.map(one, jobs[i:i + n * 4])
+        return out
+
+    def _voices(self, audio: np.ndarray, turns: Sequence[SpeakerTurn], step: Callable[[float], None]):
         """話者ごとの (発話の合計秒, 声の特徴)。長い発話から順に、話者あたり合計 60 秒まで使う。"""
-        so = self._so
-        ex = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(
-            model=str(self.files["embedding"]), num_threads=self.threads))
         durations: Dict[int, float] = {}
         for t in turns:
             durations[t.speaker] = durations.get(t.speaker, 0.0) + t.end - t.start
-        voices: Dict[int, np.ndarray] = {}
+        who, jobs, secs = [], [], []
         for spk, parts in solo_parts(turns).items():
-            total, used = None, 0.0
+            used = 0.0
             for start, end in sorted(parts, key=lambda p: p[0] - p[1]):
-                if stop():
-                    return durations, voices
                 sec = min(10.0, end - start)
-                if used >= 60.0 or sec < 0.3 or (sec < 1.0 and total is not None):
+                if used >= 60.0 or sec < 0.3 or (sec < 1.0 and used):
                     break
-                st = ex.create_stream()
-                a = int(start * 16000)
-                st.accept_waveform(16000, audio[a:a + int(sec * 16000)])
-                st.input_finished()
-                if not ex.is_ready(st):
-                    continue
-                v = np.asarray(ex.compute(st), dtype=np.float64)
-                n = np.linalg.norm(v)
-                if n > 0:
-                    total = v / n * sec + (0.0 if total is None else total)
-                    used += sec
-            if total is not None and np.linalg.norm(total) > 0:
-                voices[spk] = total / np.linalg.norm(total)
-        return durations, voices
+                a = int(start * RATE)
+                who.append(spk)
+                jobs.append([(a, a + int(sec * RATE))])
+                secs.append(sec)
+                used += sec
+        total: Dict[int, np.ndarray] = {}
+        for spk, sec, v in zip(who, secs, self._embed_all(audio, jobs, step)):
+            if v is not None:
+                total[spk] = total.get(spk, 0.0) + v * sec
+        return durations, {k: v / np.linalg.norm(v) for k, v in total.items() if np.linalg.norm(v) > 0}
+
+    # --- 区切り ---
+    def _segment(self, audio: np.ndarray, starts: List[int], step: Callable[[float], None]) -> np.ndarray:
+        """窓ごとの、話者 3 人がコマごとに話しているか（窓, コマ, 3）。"""
+        name, out = self._seg.get_inputs()[0].name, []
+        for i in range(0, len(starts), 8):
+            step(i / len(starts))
+            batch = np.zeros((len(starts[i:i + 8]), 1, WINDOW), np.float32)
+            for j, a in enumerate(starts[i:i + 8]):
+                piece = audio[a:a + WINDOW]
+                batch[j, 0, :len(piece)] = piece
+            out.append(POWERSET[self._seg.run(None, {name: batch})[0].argmax(-1)])
+        return np.concatenate(out)
+
+    def _cluster(self, voices: np.ndarray, count: int, threshold: float) -> np.ndarray:
+        if len(voices) < 2:
+            return np.zeros(len(voices), int)
+        so = self._so
+        cfg = so.FastClusteringConfig(num_clusters=count if count > 0 else -1, threshold=threshold)
+        return np.asarray(so.FastClustering(cfg)(voices.astype(np.float32)))
 
     def process(self, audio: np.ndarray, num_speakers: int = 0, threshold: float = DEFAULT_THRESHOLD,
                 progress: Optional[Callable[[float], bool]] = None, max_speakers: int = 0) -> List[SpeakerTurn]:
         """16 kHz モノラルの音声全体を処理する。progress(割合) が True を返したら中止する。
         num_speakers: 話者の人数（0 は自動）。max_speakers: 自動のときの上限（0 はなし）。"""
-        # 人数の指定があっても、まず自動で細かく分けてからまとめる（最初から人数を決めて分けると、
-        # 雑音などで外れた声が 1 人分を占め、別の人どうしが混ざりやすい）
-        sd = self._make(0, threshold)
         audio = np.ascontiguousarray(np.asarray(audio, dtype=np.float32))
-        if len(audio) < sd.sample_rate:  # 1 秒未満は 1 人とみなす
-            return [SpeakerTurn(0.0, len(audio) / sd.sample_rate, 1)] if len(audio) else []
+        if len(audio) < RATE:  # 1 秒未満は 1 人とみなす
+            return [SpeakerTurn(0.0, len(audio) / RATE, 1)] if len(audio) else []
 
-        def cb(done: int, total: int) -> int:
-            return 1 if progress is not None and progress(done / total if total else 1.0) else 0
+        def stage(lo: float, hi: float) -> Callable[[float], None]:
+            def step(frac: float) -> None:
+                if progress is not None and progress(lo + (hi - lo) * frac):
+                    raise _Cancelled()
+            return step
 
-        res = sd.process(audio, callback=cb).sort_by_start_time()
-        turns = renumber([(s.start, s.end, s.speaker) for s in res])
-        found = len({t.speaker for t in turns})
-        if num_speakers > found and turns:  # 自動では足りないので、人数を決めて分け直す
-            res = self._make(num_speakers, threshold).process(audio, callback=cb).sort_by_start_time()
-            return renumber([(s.start, s.end, s.speaker) for s in res])
-        if found < 2:
-            return turns
-        durations, voices = self._voices(audio, turns, lambda: progress is not None and progress(1.0))
-        to = merge_speakers(durations, voices, max_speakers, exact=num_speakers)
-        return renumber([(t.start, t.end, to[t.speaker]) for t in turns])
+        try:
+            return self._process(audio, num_speakers, threshold, max_speakers, stage)
+        except _Cancelled:
+            return []
+
+    def _process(self, audio, num_speakers, threshold, max_speakers, stage) -> List[SpeakerTurn]:
+        clock = [time.monotonic()]
+        self.timing = {}
+
+        def lap(name: str) -> None:
+            now = time.monotonic()
+            self.timing[name], clock[0] = round(now - clock[0], 1), now
+
+        starts = list(range(0, max(1, len(audio) - WINDOW + HOP), HOP))
+        active = self._segment(audio, starts, stage(0.0, 0.25))
+        lap("区切り")
+        frames = active.shape[1]
+        total = len(audio) // FRAME + frames + 2
+        offsets = [int(a / FRAME + 0.5) for a in starts]
+        # コマごとの同時に話している人数（重なる窓の平均）
+        heard, windows = np.zeros(total), np.zeros(total)
+        for win, o in zip(active, offsets):
+            heard[o:o + frames] += win.sum(1)
+            windows[o:o + frames] += 1
+        speaking = np.floor(heard / np.maximum(windows, 1) + 0.5).astype(int)
+
+        pieces: List[_Piece] = []
+        for w, win in enumerate(active):
+            alone = win.sum(1) == 1
+            for local in range(3):
+                solo = (win[:, local] > 0) & alone
+                if solo.sum() >= 10:
+                    pieces.append(_Piece(w, local, [(starts[w] + a * FRAME, min(len(audio), starts[w] + b * FRAME))
+                                                    for a, b in _runs(solo) if starts[w] + a * FRAME < len(audio)],
+                                         float(solo.sum()) * FRAME / RATE))
+        for p, v in zip(pieces, self._embed_all(audio, [p.parts for p in pieces], stage(0.25, 0.9))):
+            p.voice = v
+        pieces = [p for p in pieces if p.voice is not None]
+        lap("声の特徴")
+        if not pieces:
+            return []
+
+        # 十分に話している部分でまとまりを作り、短い部分は声の近いまとまりに入れる
+        firm = [p for p in pieces if p.seconds >= 1.0] or pieces
+        matrix = np.stack([p.voice for p in firm])
+
+        def grouped(count: int):
+            labels = self._cluster(matrix, count, threshold)
+            keys = sorted(set(labels.tolist()))
+            centers = np.stack([sum(p.voice * p.seconds for p, k in zip(firm, labels) if k == key) for key in keys])
+            centers /= np.maximum(np.linalg.norm(centers, axis=1, keepdims=True), 1e-9)
+            known = {id(p): keys.index(k) for p, k in zip(firm, labels.tolist())}
+            return [known.get(id(p), int((centers @ p.voice).argmax())) for p in pieces], centers
+
+        def turns_of(labels: List[int], count: int) -> List[SpeakerTurn]:
+            votes = np.zeros((total, count), np.float32)
+            for p, k in zip(pieces, labels):
+                o = offsets[p.window]
+                votes[o:o + frames, k] += active[p.window][:, p.local]
+            rank = np.argsort(-votes, axis=1, kind="stable")
+            on = np.zeros(votes.shape, bool)
+            for i in range(min(3, count)):
+                rows = np.flatnonzero(speaking > i)
+                on[rows, rank[rows, i]] = votes[rows, rank[rows, i]] > 0
+            out = []
+            for k in range(count):
+                joined: List[list] = []
+                for a, b in _runs(on[:, k]) * FRAME / RATE:
+                    if joined and a - joined[-1][1] < MIN_OFF:
+                        joined[-1][1] = b
+                    else:
+                        joined.append([a, b])
+                out += [SpeakerTurn(float(a), float(min(b, len(audio) / RATE)), k) for a, b in joined if b - a >= MIN_ON]
+            return out
+
+        # まず細かく分け、声の近いまとまりをつなぐ（最初から人数を決めて分けると、雑音などで外れた声が
+        # 1 人分を占め、別の人どうしが混ざりやすい）
+        labels, centers = grouped(0)
+        turns = turns_of(labels, len(centers))
+        if len({t.speaker for t in turns}) < num_speakers <= len(firm):  # 足りないので、人数を決めて分け直す
+            labels, centers = grouped(num_speakers)
+            turns = turns_of(labels, len(centers))
+        if len({t.speaker for t in turns}) > 1:
+            durations, voices = self._voices(audio, turns, stage(0.9, 1.0))
+            to = merge_speakers(durations, voices, max_speakers, exact=num_speakers)
+            # 結果に現れなかった小さなまとまりも、声の近い話者に含める（後から別の話者として現れないように）
+            shown = sorted(to)
+            for k in range(len(centers)):
+                if k not in to:
+                    to[k] = to[shown[int((centers[shown] @ centers[k]).argmax())]]
+            turns = turns_of([to[k] for k in labels], len(centers))
+        lap("まとめ")
+        return renumber([(t.start, t.end, t.speaker) for t in turns])
 
 
 def speaker_name(n, names: Optional[dict] = None) -> str:

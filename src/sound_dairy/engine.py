@@ -474,7 +474,9 @@ class Engine:
                       diarize_threshold=self.settings.diarize_threshold, job_id=req.get("id"), start=start,
                       max_speakers=req.get("max_speakers", 0), on_turns=lambda turns: self._relabel(rec, turns))
         job.name = req["name"]
+        job.on_hold = self._sync_summaries
         self.file_job = job
+        self._sync_summaries()
         self._current_req = req
         self._save_queue()
 
@@ -489,6 +491,7 @@ class Engine:
                 self._save_queue()
             if not self._closing:
                 self._start_next_file()
+            self._sync_summaries()
 
         if wait:
             run()
@@ -510,6 +513,12 @@ class Engine:
             self.emit({"type": "status", "message": "話者分離のモデルが未導入のため、話者は分けません（「モデル」で取得できます）"})
             return None
         return lambda: SpeakerDiarizer(folder, threads=self.settings.cpu_threads)
+
+    def _sync_summaries(self) -> None:
+        """ファイルの処理中は要約を待たせる（同時に動かすと CPU を取り合い、どちらも遅くなる）。
+        ファイルがライブ記録のために止まっているあいだは待たせない。"""
+        job = self.file_job
+        self.summaries.hold(job is not None and not job.held, "ファイルの処理を優先", key="file")
 
     def _start_next_file(self) -> None:
         with self._lock:
@@ -756,6 +765,7 @@ class Engine:
         stop = self._regroup_cancel
         ev = {"type": "regroup", "record_id": rid}
         last = [-1]
+        self.summaries.hold(True, "話者の判別を優先", key="regroup")
 
         def progress(frac: float) -> bool:
             while self.live is not None and self.live.state != "stopped" and not stop.is_set():
@@ -791,6 +801,7 @@ class Engine:
             diag.error(f"話者の分け直しに失敗: {type(e).__name__}: {e}")
             self.emit({**ev, "status": "failed", "message": str(e)})
         finally:
+            self.summaries.hold(False, key="regroup")
             if on_done is not None:
                 on_done()
 

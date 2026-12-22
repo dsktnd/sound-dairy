@@ -189,6 +189,10 @@ def test_merge_speakers():
     assert parts == {1: [(0, 3)], 2: [(4, 5), (5.5, 6)]}
 
 
+def last_regroup(e):
+    return [ev for ev in e.events if ev["type"] == "regroup"][-1]
+
+
 class ManySpeakers(FakeDiarizer):
     """自動では発話ごとに別人、人数・上限の指定があれば 2 人。"""
     calls = []
@@ -215,7 +219,7 @@ def test_regroup_speakers_keeps_text_and_names(make_engine, conv, tmp_path):
     assert [u["source_label"] for u in after["utterances"]] == ["田中", "佐藤", "田中"]
     assert [(u["id"], u["text"]) for u in after["utterances"]] == [(u["id"], u["text"]) for u in before["utterances"]]
     assert "話者3" not in Path(after["folder"], "full.txt").read_text(encoding="utf-8")
-    assert e.events[-1]["type"] == "regroup" and e.events[-1]["count"] == 2
+    assert last_regroup(e)["count"] == 2
 
     other = write_wav(tmp_path / "別.wav", tone(3.0))
     with pytest.raises(ValueError, match="長さが違います"):
@@ -244,7 +248,7 @@ def test_regroup_cancel_and_failure_keep_speakers(make_engine, conv):
     for factory, status in ((Cancel, "cancelled"), (Fail, "failed")):
         e._diarizer_factory = factory
         e.regroup_speakers(rid, speakers=2, wait=True)
-        assert e.events[-1]["status"] == status
+        assert last_regroup(e)["status"] == status
         assert e.record_detail(rid)["speakers"] == [1, 2, 3]
     assert not e.busy()
 
@@ -261,3 +265,78 @@ def test_resume_relabels_first_half(make_engine, conv):
     e.resume_file(rid, wait=True)
     assert ManySpeakers.calls[-1] == (0, 2)  # 上限の指定も引き継ぐ
     assert [u["speaker"] for u in e.store.utterances(rid)] == [1, 2, 1]
+
+
+def test_summaries_wait_while_files_run(make_engine, conv):
+    """ファイルの処理中・話者の分け直し中は要約を待たせ、終わったら必ず再開する。"""
+    held = []
+
+    class Watch(ManySpeakers):
+        def process(self, *a, **k):
+            held.append(e.summaries.held)
+            return super().process(*a, **k)
+
+    e = make_engine(diarizer_factory=Watch)
+    rid = e.add_file(str(conv), wait=True)["record_id"]
+    assert held == [True] and not e.summaries.held
+    assert e.summaries.wait_idle(5) and e.store.sections(rid)[0]["summary_status"] == "done"
+    e.regroup_speakers(rid, speakers=2, wait=True)
+    assert held == [True, True] and not e.summaries.held
+    # 理由が 2 つあるときは、両方なくなるまで待つ
+    e.summaries.hold(True, "認識の遅れ")
+    e.summaries.hold(True, key="file")
+    e.summaries.hold(False)
+    assert e.summaries.held
+    e.summaries.hold(False, key="file")
+    assert not e.summaries.held
+
+
+class FakeSpeakerDiarizer:
+    """モデルの代わりに、音の大きさを「声」とみなす（まとめる手順の試験用）。"""
+
+    def __new__(cls, cancel_at=None):
+        from sound_dairy import diarize as d
+
+        self = object.__new__(type("T", (d.SpeakerDiarizer,), {"__init__": lambda s: None}))
+        self.threads, self.timing = 2, {}
+
+        def segment(audio, starts, step):
+            out = np.zeros((len(starts), 589, 3), np.uint8)
+            for w, a in enumerate(starts):
+                step(w / len(starts))
+                for f in range(589):
+                    v = audio[a + f * d.FRAME: a + f * d.FRAME + 1]
+                    if len(v) and v[0] > 0:
+                        out[w, f, 0 if v[0] < 0.5 else 1] = 1
+            return out
+
+        def embed(audio, jobs, step):
+            step(0.0)
+            return [unit(1, 0.0, 0.1) if np.mean([audio[a:b].mean() for a, b in p]) < 0.5 else unit(0, 1, 0.1)
+                    for p in jobs]
+
+        self._segment, self._embed_all = segment, embed
+        return self
+
+
+def test_process_joins_windows_and_stops():
+    import types
+
+    pytest.importorskip("sherpa_onnx")
+    import sherpa_onnx
+
+    d = FakeSpeakerDiarizer()
+    d._so = types.SimpleNamespace(FastClustering=sherpa_onnx.FastClustering,
+                                  FastClusteringConfig=sherpa_onnx.FastClusteringConfig)
+    sr = 16000
+    # A 0～12 秒、B 12～20 秒、無音、A 23～30 秒（窓の長さ・ずらす幅より長い発話もつながる）
+    audio = np.concatenate([np.full(12 * sr, 0.2), np.full(8 * sr, 0.9), np.zeros(3 * sr), np.full(7 * sr, 0.2)])
+    marks = []
+    turns = d.process(audio, progress=lambda p: marks.append(p))
+    assert [t.speaker for t in turns] == [1, 2, 1]
+    assert [round(t.start) for t in turns] == [0, 12, 23] and [round(t.end) for t in turns] == [12, 20, 30]
+    assert marks == sorted(marks) and 0 <= marks[0] and marks[-1] <= 1
+    assert len({t.speaker for t in d.process(audio, max_speakers=1)}) == 1
+    assert d.process(np.zeros(30 * sr)) == []
+    assert d.process(audio, progress=lambda p: p > 0.2) == []  # 中止
+    assert [t.speaker for t in d.process(np.zeros(100))] == [1]
