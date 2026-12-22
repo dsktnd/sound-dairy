@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import re
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
@@ -41,8 +44,17 @@ def atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def record_folder_name(created: datetime, record_id: str) -> str:
-    return f"{created:%Y%m%d_%H%M%S}_{record_id[:8]}"
+def record_folder_name(start: datetime, record_id: str) -> str:
+    return f"{start:%Y%m%d_%H%M%S}_{record_id[:8]}"
+
+
+def dated_folder(base: Path, start: datetime, record_id: str) -> Path:
+    """記録のフォルダー: 保存先\\録音した日\\開始日時_ID。"""
+    return Path(base) / f"{start:%Y-%m-%d}" / record_folder_name(start, record_id)
+
+
+def is_day_folder(path: Path) -> bool:
+    return re.fullmatch(r"\d{4}-\d{2}-\d{2}", Path(path).name) is not None
 
 
 def speaker_label(rec: Record, u) -> str:
@@ -58,9 +70,47 @@ def speaker_label(rec: Record, u) -> str:
     return SOURCE_LABELS.get(u["source"], u["source"])
 
 
+def _locked(fn):
+    @functools.wraps(fn)
+    def run(self, *args, **kw):
+        with self.lock:
+            return fn(self, *args, **kw)
+    return run
+
+
 class RecordWriter:
     def __init__(self, store: Store):
         self.store = store
+        self.lock = threading.RLock()  # 書き出しとフォルダーの移動が重ならないようにする
+
+    def move(self, record_id: str, dest: Path) -> None:
+        """記録のフォルダーを移し、履歴の場所も直す。できなければ元のまま。"""
+        dest = Path(dest)
+        with self.lock:
+            src = Path(self.store.record(record_id).folder)
+            if dest.exists():
+                raise FileExistsError(f"移動先が既にあります: {dest}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.rename(src, dest)
+            except OSError:
+                self.remove_empty_day(dest.parent)
+                raise
+            try:
+                self.store.update_record(record_id, folder=str(dest))
+            except Exception:
+                os.rename(dest, src)
+                raise
+            self.remove_empty_day(src.parent)
+
+    @staticmethod
+    def remove_empty_day(folder: Path) -> None:
+        """空になった日付のフォルダーを消す（ほかのファイルがあれば残る）。"""
+        if is_day_folder(folder):
+            try:
+                Path(folder).rmdir()
+            except OSError:
+                pass
 
     # --- 表示用の時刻 ---
     @staticmethod
@@ -87,6 +137,7 @@ class RecordWriter:
         return sorted(folder.glob("*")) if folder.exists() else []
 
     # --- 区間 ---
+    @_locked
     def write_section(self, record_id: str, idx: int) -> List[Path]:
         rec = self.store.record(record_id)
         sec = self.store.section(record_id, idx)
@@ -127,6 +178,7 @@ class RecordWriter:
             written.append(path)
         return written
 
+    @_locked
     def write_summary(self, record_id: str, idx: int) -> Optional[Path]:
         rec = self.store.record(record_id)
         sec = self.store.section(record_id, idx)
@@ -154,6 +206,7 @@ class RecordWriter:
         return path
 
     # --- 全文 ---
+    @_locked
     def write_full(self, record_id: str) -> Path:
         rec = self.store.record(record_id)
         lines = [rec.name, ""]
@@ -170,6 +223,7 @@ class RecordWriter:
         atomic_write(path, "\n".join(lines) + "\n")
         return path
 
+    @_locked
     def rewrite_all(self, record_id: str) -> List[Path]:
         """再出力（UI-03）。"""
         out: List[Path] = []

@@ -915,6 +915,14 @@ $("pick-records").addEventListener("click", () => guarded(async () => {
   $("settings-msg").className = "muted";
   $("settings-msg").textContent = "「保存」を押すと、次の記録からこのフォルダーに保存します";
 }));
+$("organize-records").addEventListener("click", () => guarded(async () => {
+  const list = await api("organize_preview");
+  if (!list.length) { toast("整理が必要な記録はありません"); return; }
+  if (!confirm(`${list.length} 件の記録を、録音した日ごとのフォルダーへ移します（内容は変わりません）。\n\n例:\n${list[0].from}\n→ ${list[0].to}\n\nよろしいですか？`)) return;
+  const r = await api("organize_apply");
+  toast(`${r.moved.length} 件を整理しました` + (r.failed.length ?
+    `。${r.failed.length} 件は移せませんでした（ファイルを開いていれば閉じて、もう一度押してください）` : ""));
+}));
 $("reset-records").addEventListener("click", () => {
   $("set-records-dir").value = "";
   $("settings-msg").className = "muted";

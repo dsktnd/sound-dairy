@@ -26,7 +26,7 @@ from .audio_io import AudioInfo, probe
 from .diag import diag
 from .filejob import FileJob
 from .live import MODES, LiveSession
-from .output import RecordWriter, record_folder_name, speaker_label
+from .output import RecordWriter, dated_folder, is_day_folder, speaker_label
 from .pipeline import RecordPipeline, TranslateJob, last_section_index, section_index
 from .settings import Settings, app_root, bundle_root, other_language, portable_home
 from .store import Store
@@ -217,7 +217,9 @@ class Engine:
     def _new_record(self, name: Optional[str], kind: str, extra: dict, source_path=None):
         now = datetime.now()
         rid = uuid.uuid4().hex
-        folder = self.settings.records_path() / record_folder_name(now, rid)
+        recorded = (extra.get("recorded") or {}).get("start")  # 録音した日。不明・ライブは今日
+        start = datetime.fromisoformat(recorded) if recorded else now
+        folder = dated_folder(self.settings.records_path(), start, rid)
         folder.mkdir(parents=True, exist_ok=True)
         return self.store.create_record(
             record_id=rid, name=name or f"{now:%Y-%m-%d %H:%M} の記録", kind=kind, folder=folder,
@@ -627,8 +629,40 @@ class Engine:
             Path(rec.folder).rmdir()
         except OSError:
             pass
+        self.writer.remove_empty_day(Path(rec.folder).parent)
         self.store.delete_record(rec.id)
         return files
+
+    # --- 日付ごとのフォルダー ---
+    def _day_folder(self, rec) -> Path:
+        """録音した日に合わせた、記録のフォルダーの場所（いまの保存先の中で日付だけを変える）。"""
+        parent = Path(rec.folder).parent
+        if is_day_folder(parent) and parent != self.settings.records_path():
+            parent = parent.parent
+        return dated_folder(parent, datetime.fromisoformat(self.recorded_span(rec)["start"]), rec.id)
+
+    def organize_preview(self) -> List[dict]:
+        """録音した日のフォルダーに入っていない記録（以前の版の記録など）。処理中・フォルダーのない記録は除く。"""
+        out = []
+        for rec in self.store.records(limit=1_000_000):
+            if rec.status in ("processing", "held", "running", "paused") or not Path(rec.folder).is_dir():
+                continue
+            dest = self._day_folder(rec)
+            if Path(rec.folder) != dest:
+                out.append({"id": rec.id, "name": rec.name, "from": rec.folder, "to": str(dest)})
+        return out
+
+    def organize_apply(self) -> dict:
+        """これまでの記録を、録音した日のフォルダーへ移す。移せない記録は元の場所に残す。"""
+        moved, failed = [], []
+        for x in self.organize_preview():
+            try:
+                self.writer.move(x["id"], Path(x["to"]))
+                moved.append(x["id"])
+            except Exception as e:  # noqa: BLE001  1 件の失敗で止めない
+                diag.error(f"記録のフォルダーを移せません: {type(e).__name__}: {e}")
+                failed.append({"id": x["id"], "name": x["name"], "error": str(e)})
+        return {"moved": moved, "failed": failed}
 
     def rename_speakers(self, record_id: str, names: Dict[str, str]) -> dict:
         """話者分離の「話者1」などに名前を付け、本文のファイルを出力し直す（空欄は「話者N」に戻す）。"""
@@ -789,6 +823,14 @@ class Engine:
         self.store.set_wall_starts(rec.id, {u["id"]: (w.isoformat(timespec="seconds") if (w := rec.wall_for(u["t_start"]))
                                                       else None) for u in self.store.utterances(rec.id)})
         self.writer.rewrite_all(rec.id)
+        dest = self._day_folder(rec)
+        if rec.status not in ("processing", "held") and Path(rec.folder) != dest:
+            try:
+                self.writer.move(rec.id, dest)
+            except OSError as e:  # ファイルを開いているなど。日時は直し、フォルダーは元のまま
+                diag.error(f"記録のフォルダーを移せません: {type(e).__name__}: {e}")
+                self.emit({"type": "status", "message": "日時は直しましたが、フォルダーを移せませんでした"
+                           "（ファイルを開いていれば閉じて、「設定」の「日付ごとに整理」を押してください）"})
         return self.record_detail(rec.id)
 
     def recorded_from_name(self, record_id: str) -> dict:
@@ -1091,6 +1133,10 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         if m.get("start"):
             return engine.calendar_range(m["start"], m["end"])
         return engine.calendar(m["year"], m["month"])
+    if cmd == "organize_preview":
+        return engine.organize_preview()
+    if cmd == "organize_apply":
+        return engine.organize_apply()
     if cmd == "resume_file":
         return engine.resume_file(m["record_id"])
     if cmd == "recorded_from_name":
