@@ -299,3 +299,10 @@ body.focus .live-bar { padding: 10px 0; }
 .redate-table th { position: sticky; top: 0; background: var(--panel); }
 .redate-table td:first-child, .redate-table th:first-child { width: 28px; }
 .small-text { font-size: 11px; word-break: break-all; }
+
+/* 続きから処理 */
+.queue .job .tag { margin-left: 6px; padding: 0 6px; border-radius: 8px; font-size: 11px;
+  background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
+.resume-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 10px; border-radius: 6px; background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.resume-line.muted { background: none; padding: 0; }

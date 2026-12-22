@@ -308,3 +308,39 @@ def test_upload_keeps_file_time_for_recording_date(web, tmp_path):
     assert [x["id"] for x in cal] == [done["record_id"]]
     rec = cmd(server, "set_recorded_at", record_id=done["record_id"], start="2024-12-14T09:00:00")["result"]
     assert rec["recorded"]["source"] == "manual"
+
+
+def test_uploads_survive_restart_for_resume(tmp_path):
+    """閉じたときに待機中・中断だった受け取りファイルは残し、次に起動したら続きを処理する。"""
+    s = Settings(interval_min=1, records_dir=str(tmp_path / "Records"))
+    home = tmp_path / "home"
+
+    def factory(emit):
+        return Engine(s, emit=emit, root=home, asr_factory=FakeAsr,
+                      translator_factory=FakeTranslator, llm_factory=FakeLLM, vad_factory=lambda: amp_vad)
+
+    app = WebApp(factory, capture_factory=FakeCapture)
+    app.uploads.mkdir(parents=True, exist_ok=True)
+    stray = app.uploads / "deadbeef_stray.wav"
+    stray.write_bytes(b"x")
+    audio = np.concatenate([silence(1), tone(2), silence(1)])
+    kept = write_wav(app.uploads / "0123abcd_待機.wav", audio)
+    app.engine.start_live("mic", ticker=False)
+    job = app.engine.add_file(str(kept), name="待機")
+    assert job["queued"]
+    app.engine.live.stop()
+    app.engine._closing = True  # ライブ終了で処理が始まる前に閉じたことにする
+    app.close()
+    assert kept.exists()
+
+    app2 = WebApp(factory, capture_factory=FakeCapture)
+    try:
+        assert not stray.exists()  # どこからも使われていない受け取りファイルは消す
+        assert app2.resumed_files == 1
+        assert app2.command("app_info", {})["resumed_files"] == 1
+        app2.engine.wait_file()
+        rec = [r for r in app2.engine.store.records() if r.kind == "file"][0]
+        assert rec.status == "completed" and rec.name == "待機"
+        assert not kept.exists()  # 最後まで処理したら消す
+    finally:
+        app2.close()

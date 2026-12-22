@@ -284,6 +284,11 @@ class Store:
                 (record_id, idx, t_start, t_end, note, summary_status, now_iso()),
             )
 
+    def delete_sections_from(self, record_id: str, idx: int) -> None:
+        """idx 以降の区間を消す（続きから処理するとき、閉じ直すため）。"""
+        with self.tx() as db:
+            db.execute("DELETE FROM sections WHERE record_id=? AND idx>=?", (record_id, idx))
+
     def sections(self, record_id: str) -> List[sqlite3.Row]:
         return self._q("SELECT * FROM sections WHERE record_id=? ORDER BY idx", (record_id,))
 

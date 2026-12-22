@@ -85,8 +85,19 @@ def probe(path: Path) -> AudioInfo:
     return info
 
 
-def iter_pcm(path: Path, block_sec: float = 1.0) -> Iterator[np.ndarray]:
-    """16 kHz・モノラル・float32 の音声を block_sec ごとに返す。"""
+def iter_pcm(path: Path, block_sec: float = 1.0, start: float = 0.0) -> Iterator[np.ndarray]:
+    """16 kHz・モノラル・float32 の音声を block_sec ごとに返す。start 秒より前は読み飛ばす（続きから処理）。"""
+    skip = int(round(max(0.0, start) * SAMPLE_RATE))
+    for block in _iter_pcm(path, block_sec):
+        if skip >= len(block):
+            skip -= len(block)
+            continue
+        if skip:
+            block, skip = block[skip:], 0
+        yield block
+
+
+def _iter_pcm(path: Path, block_sec: float = 1.0) -> Iterator[np.ndarray]:
     import av
 
     block = int(block_sec * SAMPLE_RATE)

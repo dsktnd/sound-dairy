@@ -54,7 +54,7 @@ PASS_THROUGH = {
     "set_direction", "mute", "check_file", "file_queue", "history", "retranslate", "rerun_summary",
     "export", "delete_preview", "delete", "record", "settings_get", "settings_set", "models",
     "models_import", "models_reload", "status", "rename_speakers", "calendar", "set_recorded_at",
-    "recorded_from_name", "recorded_from_names_preview", "recorded_from_names_apply",
+    "recorded_from_name", "recorded_from_names_preview", "recorded_from_names_apply", "resume_file",
 }
 
 
@@ -159,6 +159,12 @@ class WebApp:
         self._clean_uploads()
         self._watchdog = threading.Thread(target=self._watch_captures, name="capture-watch", daemon=True)
         self._watchdog.start()
+        # 前回閉じたときに残っていたファイルを続きから処理する
+        self.resumed_files = 0
+        try:
+            self.resumed_files = self.engine.resume_pending()
+        except Exception as e:  # noqa: BLE001  起動は止めない
+            diag.error(f"前回の続きを始められません: {e}")
 
     # --- 音声の取得 ---
     def _device(self, source: str) -> Optional[str]:
@@ -272,19 +278,26 @@ class WebApp:
             return False
 
     def _after_record(self, ev: dict) -> None:
-        """処理が終わった受け取りファイルを消す（記録の本文・履歴は残る）。"""
-        if ev.get("type") != "record_finished":
+        """最後まで処理した受け取りファイルを消す（記録の本文・履歴は残る）。
+        途中で止まったもの（キャンセル・アプリを閉じた）は、続きから処理できるよう残す。"""
+        if ev.get("type") != "record_finished" or ev.get("status") != "completed":
             return
         rec = self.engine.store.record(ev["record_id"])
         if rec.source_path and self._is_upload(rec.source_path):
             Path(rec.source_path).unlink(missing_ok=True)
 
     def _clean_uploads(self) -> None:
-        """前回の異常終了で残った受け取りファイル（処理待ちだったもの）を消す。"""
-        if self.uploads.is_dir():
-            for f in self.uploads.iterdir():
-                if f.is_file():
-                    f.unlink(missing_ok=True)
+        """使われていない受け取りファイルを消す。待機列のファイルと、続きから処理できる記録
+        （中断・未完了）のファイルは残す。"""
+        if not self.uploads.is_dir():
+            return
+        keep = {os.path.normcase(str(Path(p).resolve())) for p in self.engine.queued_paths()}
+        for rec in self.engine.store.records(limit=1_000_000):
+            if rec.kind == "file" and rec.status in ("interrupted", "incomplete", "processing", "held") and rec.source_path:
+                keep.add(os.path.normcase(str(Path(rec.source_path).resolve())))
+        for f in self.uploads.iterdir():
+            if f.is_file() and os.path.normcase(str(f.resolve())) not in keep:
+                f.unlink(missing_ok=True)
 
     # --- モデルの取得（別プロセス。通常の処理プロセスはネットワークに接続しない） ---
     def _start_download(self, keys: List[str]) -> None:
@@ -355,7 +368,13 @@ class WebApp:
                                                   ensure_ascii=False))
         e = self.engine
         if cmd == "app_info":
-            return self.info()
+            return {**self.info(), "resumed_files": self.resumed_files}
+        if cmd == "delete":  # 記録を消したら、残していた受け取りファイルも消す
+            rec = e.store.record(m["record_id"])
+            out = _dispatch(e, "delete", m)
+            if rec.source_path and self._is_upload(rec.source_path):
+                Path(rec.source_path).unlink(missing_ok=True)
+            return out
         if cmd == "start_live":
             from .live import MODES
 

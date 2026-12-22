@@ -31,6 +31,7 @@ class FileJob:
         num_speakers: int = 0,
         diarize_threshold: float = 0.5,
         job_id: Optional[str] = None,
+        start: float = 0.0,
     ):
         self.pipeline = pipeline
         self.info = info
@@ -40,7 +41,8 @@ class FileJob:
         self._cancel = threading.Event()
         self._run_ok = threading.Event()
         self._run_ok.set()
-        self.position = 0.0
+        self.start = max(0.0, float(start))  # 続きから処理するときの開始位置（秒）
+        self.position = self.start
         self.result: Optional[dict] = None
         self.diarizer_factory = diarizer_factory
         self.job_id = job_id
@@ -125,7 +127,7 @@ class FileJob:
         rec.settings = settings
         self.pipeline.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
         self.pipeline.speaker_of = lambda a, b: assign(turns, a, b)
-        self._changes = speaker_changes(turns)
+        self._changes = [t for t in speaker_changes(turns) if t > self.start]
         self.emit({"type": "speakers", "record_id": rec.id, "count": n})
         return True
 
@@ -149,14 +151,15 @@ class FileJob:
         duration = self.info.duration
         self.pipeline.store.update_record(rec_id, status="processing", duration=duration)
         self.emit({"type": "file_started", "record_id": rec_id, "job_id": self.job_id, "path": str(self.info.path),
-                   "duration": round(duration, 1)})
+                   "name": getattr(self, "name", None),
+                   "duration": round(duration, 1), "resumed_from": round(self.start, 1) if self.start else None})
         last_pct = -1.0
         status, message = "completed", None
         if self.diarizer_factory is not None and not self._diarize():
-            self.result = self.pipeline.finish(0.0, "interrupted", "キャンセルされました")
+            self.result = self.pipeline.finish(self.position, "interrupted", "キャンセルされました")
             return self.result
         try:
-            for block in iter_pcm(self.info.path):
+            for block in iter_pcm(self.info.path, start=self.start):
                 self._run_ok.wait()
                 if self._cancel.is_set():
                     status, message = "interrupted", "キャンセルされました（確定分のみ保存）"

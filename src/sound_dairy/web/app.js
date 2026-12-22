@@ -351,7 +351,7 @@ function renderJob(id) {
     actions.push(el("button", { class: "small", onclick: () => { showTab("history"); guarded(() => showRecord(j.record_id)); } }, "履歴で見る"),
                  el("button", { class: "small", onclick: () => api("open_folder", { record_id: j.record_id }).catch((e) => toast(e.message)) }, "フォルダー"));
   const row = el("li", { class: `job ${j.status}` },
-    el("span", { class: "name" }, j.name),
+    el("span", { class: "name" }, j.name, j.resume ? el("span", { class: "tag" }, "続きから") : null),
     el("span", { class: "state" }, JOB_LABELS[j.status] + (j.detail ? `　${j.detail}` : "")),
     el("span", { class: "actions" }, ...actions));
   if (j.row) j.row.replaceWith(row); else $("file-queue").append(row);
@@ -417,7 +417,7 @@ drop.addEventListener("drop", (e) => guarded(() => addFiles(e.dataTransfer.files
 // 画面を開き直したとき、処理中・待機中のファイルを一覧に戻す
 async function loadFileQueue() {
   for (const q of await api("file_queue"))
-    setJob(q.job_id, { name: q.name, status: q.status, record_id: q.record_id || null,
+    setJob(q.job_id, { name: q.name, status: q.status, record_id: q.record_id || null, resume: !!q.resume,
                        detail: q.status === "processing" ? `${Math.round(q.percent || 0)}%` : "" });
 }
 
@@ -739,6 +739,23 @@ function speakerEditor(d) {
     el("div", { class: "speaker-inputs" }, ...d.speakers.map((n, i) => el("label", {}, `話者${n}`, inputs[i])), save));
 }
 
+// 中断・未完了のファイルを続きから処理する（同じ記録に追記する）
+function resumeLine(d) {
+  const r = d.resume || {};
+  if (!r.possible && !r.reason) return null;
+  if (!r.possible)
+    return el("p", { class: "resume-line muted" }, `続きから処理できません: ${r.reason}`);
+  return el("p", { class: "resume-line" },
+    el("span", {}, `${hms(r.from)} まで処理済みです。`),
+    el("button", { class: "primary", onclick: () => guarded(async () => {
+      const res = await api("resume_file", { record_id: d.id });
+      // 処理の開始・終了の知らせが先に届いていれば、そちらの表示を使う
+      if (!fileJobs.has(res.job_id) && res.queued) setJob(res.job_id, { name: d.name, status: "waiting", resume: true, detail: "" });
+      toast(res.queued ? "続きからの処理を待機列に入れました" : "続きから処理を始めました（「ファイル」タブで進み具合を表示）");
+      showRecord(d.id);
+    }) }, "続きから処理"));
+}
+
 async function showRecord(id) {
   state.historySelected = id;
   document.querySelectorAll("#history-list li").forEach((li) => li.classList.remove("active"));
@@ -750,6 +767,7 @@ async function showRecord(id) {
     recordedLine(d),
     el("p", { class: "muted" }, `${d.kind === "live" ? "ライブ" : "ファイル"}　${STATUS_LABELS[d.status] || d.status}` +
       `　処理: ${(d.created_at || "").replace("T", " ")}` + (d.message ? `　${d.message}` : "")),
+    resumeLine(d),
     el("div", { class: "buttons" },
       act("フォルダーを開く", () => api("open_folder", { record_id: id })),
       act("ファイルを出力し直す", async () => { await api("export", { record_id: id }); toast("出力し直しました"); }),
@@ -977,13 +995,22 @@ function onEvent(ev) {
       break;
     }
     case "file_started":
-      if (ev.job_id) setJob(ev.job_id, { status: "processing", record_id: ev.record_id, detail: "" });
+      if (ev.job_id) {
+        // 続きから処理するときは、同じ記録の前の行（中断）をこの行に置き換える
+        for (const [id, j] of [...fileJobs]) {
+          if (id !== ev.job_id && j.record_id === ev.record_id) { j.row?.remove(); fileJobs.delete(id); }
+        }
+        const known = fileJobs.get(ev.job_id);
+        setJob(ev.job_id, { status: "processing", record_id: ev.record_id, detail: "",
+                            name: known?.name || ev.name || "", resume: ev.resumed_from != null || !!known?.resume });
+      }
       state.fileRecord = ev.record_id;
       fileT.clear();
       showMsg("file-msg", "");
       setFileBusy(true);
-      $("file-progress").style.width = "0";
-      $("file-status").textContent = `処理中: ${ev.path.split(/[\\/]/).pop().replace(/^[0-9a-f]{8}_/, "")}（${hms(ev.duration)}）`;
+      $("file-progress").style.width = ev.resumed_from && ev.duration ? `${ev.resumed_from / ev.duration * 100}%` : "0";
+      $("file-status").textContent = `処理中: ${ev.path.split(/[\\/]/).pop().replace(/^[0-9a-f]{8}_/, "")}（${hms(ev.duration)}）` +
+        (ev.resumed_from ? `　${hms(ev.resumed_from)} から続きを処理` : "");
       break;
     case "speakers":
       if (ev.record_id === state.fileRecord) toast(`${ev.count} 人の話者を検出しました。文字起こしを始めます`);
@@ -1002,7 +1029,9 @@ function onEvent(ev) {
       }
       break;
     case "file_queued":
-      if (ev.status !== "待機中" && fileJobs.has(ev.job_id)) setJob(ev.job_id, { detail: ev.status });
+      if (!fileJobs.has(ev.job_id)) {  // 起動時に前回の続きを並べたとき・履歴から続きを指定したとき
+        if (ev.name) setJob(ev.job_id, { name: ev.name, status: "waiting", resume: !!ev.resume, detail: "" });
+      } else if (ev.status !== "待機中") setJob(ev.job_id, { detail: ev.status });
       break;
     case "file_removed": if (fileJobs.has(ev.job_id)) setJob(ev.job_id, { status: "removed", detail: "" }); break;
     case "file_failed": setJob(ev.job_id, { name: ev.name, status: "failed", detail: ev.message }); break;
@@ -1149,6 +1178,7 @@ window.addEventListener("beforeunload", (e) => {
   }
   applyLiveMode();
   connect();
+  if (state.info.resumed_files) toast(`前回閉じたときに残っていたファイル ${state.info.resumed_files} 件の処理を再開します（「ファイル」タブ）`);
   if (state.info.recovered?.length) toast(`前回異常終了した記録 ${state.info.recovered.length} 件を復旧しました（履歴に「未完了」で表示）`);
   await updateReadiness();
   loadFileQueue().catch(() => {});

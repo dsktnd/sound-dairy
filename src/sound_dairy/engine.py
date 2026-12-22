@@ -27,7 +27,7 @@ from .diag import diag
 from .filejob import FileJob
 from .live import MODES, LiveSession
 from .output import RecordWriter, record_folder_name, speaker_label
-from .pipeline import RecordPipeline, TranslateJob, last_section_index
+from .pipeline import RecordPipeline, TranslateJob, last_section_index, section_index
 from .settings import Settings, app_root, bundle_root, other_language, portable_home
 from .store import Store
 from .textfix import TextRules
@@ -102,6 +102,8 @@ class Engine:
         self.file_job: Optional[FileJob] = None
         self._file_thread: Optional[threading.Thread] = None
         self._file_queue: List[dict] = []
+        self._current_req: Optional[dict] = None  # 処理中のファイル（待機列の保存用）
+        self._closing = False
         self._lock = threading.RLock()
         self.recovered = self.recover()
         if start_summaries:
@@ -292,38 +294,187 @@ class Engine:
                "diarize": self.settings.diarize_files if diarize is None else bool(diarize),
                "speakers": int(speakers), "recorded": rt.as_dict() if rt else None}
         self.check_models([req["direction"]])
+        return self._enqueue(req, wait)
+
+    def _enqueue(self, req: dict, wait: bool = False) -> Optional[dict]:
+        """待機列に入れる（何も処理していなければすぐ始める）。待機列はファイルにも保存する。"""
+        info: AudioInfo = req["info"]
         with self._lock:
             busy_live = self.live is not None and self.live.state not in ("stopped",)
             busy_file = self._file_thread is not None and self._file_thread.is_alive()
             if busy_live or busy_file:
                 self._file_queue.append(req)
+                self._save_queue()
                 self.emit({"type": "file_queued", "job_id": req["id"], "name": req["name"], "path": str(info.path),
-                           "position": len(self._file_queue),
+                           "position": len(self._file_queue), "resume": bool(req.get("resume_record")),
                            "status": "ライブ終了後に処理" if busy_live else "待機中"})
                 return {"job_id": req["id"], "queued": True, "position": len(self._file_queue)}
             result = self._run_file(req, wait)
             return result if wait else {"job_id": req["id"], "queued": False, "position": 0}
 
+    # --- 待機列の保存（アプリを閉じても次に起動したとき続ける） ---
+    @property
+    def _queue_path(self) -> Path:
+        return self.root / "file_queue.json"
+
+    @staticmethod
+    def _req_json(req: dict) -> dict:
+        return {"id": req["id"], "path": str(req["info"].path), "name": req["name"], "direction": req["direction"],
+                "diarize": bool(req.get("diarize")), "speakers": int(req.get("speakers") or 0),
+                "recorded": req.get("recorded"), "resume_record": req.get("resume_record"),
+                "record_id": req.get("record_id")}
+
+    def _save_queue(self) -> None:
+        """処理中（中断したものを含む）と待機中のファイルを保存する。空ならファイルを消す。"""
+        with self._lock:
+            items = ([self._req_json(self._current_req)] if self._current_req else []) + \
+                [self._req_json(r) for r in self._file_queue]
+        try:
+            if not items:
+                self._queue_path.unlink(missing_ok=True)
+                return
+            tmp = self._queue_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"version": 1, "items": items}, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, self._queue_path)
+        except OSError as e:
+            diag.error(f"待機列を保存できません: {e}")
+
+    def queued_paths(self) -> List[str]:
+        """保存した待機列が使うファイル（受け取ったファイルを消さないため）。"""
+        try:
+            data = json.loads(self._queue_path.read_text(encoding="utf-8"))
+            return [it["path"] for it in data.get("items", [])]
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
+
+    def resume_pending(self) -> int:
+        """前回閉じたときに残っていたファイル（途中だったものは続きから）を待機列に戻して処理を始める。"""
+        try:
+            data = json.loads(self._queue_path.read_text(encoding="utf-8"))
+            items = list(data.get("items", []))
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError) as e:
+            diag.error(f"前回の待機列を読めません: {e}")
+            return 0
+        reqs = []
+        for it in items:
+            try:
+                rid = it.get("resume_record") or it.get("record_id")
+                if rid:  # 途中だった（閉じた・異常終了した）ファイルは続きから
+                    reqs.append(self._resume_req(rid, job_id=it.get("id")))
+                    continue
+                info = probe(Path(it["path"]))
+                req = {"id": it.get("id") or uuid.uuid4().hex[:12], "info": info, "name": it.get("name") or info.path.stem,
+                       "direction": it.get("direction") or self.settings.file_direction,
+                       "diarize": bool(it.get("diarize")), "speakers": int(it.get("speakers") or 0),
+                       "recorded": it.get("recorded")}
+                self.check_models([req["direction"]])
+                reqs.append(req)
+            except Exception as e:  # noqa: BLE001  1 つ使えなくても残りは続ける
+                self.emit({"type": "file_failed", "job_id": it.get("id"), "name": it.get("name", ""),
+                           "path": it.get("path", ""), "message": f"前回の続きを処理できません: {e}"})
+        with self._lock:
+            self._file_queue.extend(reqs)
+            self._save_queue()
+        for req in reqs:
+            self.emit({"type": "file_queued", "job_id": req["id"], "name": req["name"], "path": str(req["info"].path),
+                       "position": 0, "resume": bool(req.get("resume_record")), "status": "待機中"})
+        if reqs:
+            self.emit({"type": "status", "message": f"前回閉じたときに残っていたファイル {len(reqs)} 件の処理を再開します"})
+        self._start_next_file()
+        return len(reqs)
+
+    # --- 続きから処理 ---
+    def resume_info(self, rec) -> dict:
+        """続きから処理できるか（履歴の画面用）。from は再開する位置（秒）。"""
+        if rec.kind != "file" or rec.status not in ("interrupted", "incomplete"):
+            return {"possible": False}
+        if any(r.get("resume_record") == rec.id for r in self._file_queue) or \
+                (self.file_job is not None and self.file_job.pipeline.record.id == rec.id):
+            return {"possible": False, "reason": "処理待ちに入っています"}
+        start = self._resume_start(rec)
+        if not rec.source_path or not Path(rec.source_path).is_file():
+            return {"possible": False, "reason": "元の録音ファイルが見つかりません", "from": start}
+        if rec.duration and start >= rec.duration - 1.0:
+            return {"possible": False, "reason": "最後まで処理済みです", "from": start}
+        return {"possible": True, "from": round(start, 1)}
+
+    def _resume_start(self, rec) -> float:
+        """続きの開始位置: 最後に確定した発話の終わり。確定前だった発話（最長でも途中確定の長さ）を
+        取りこぼさないよう、中断した位置からその分だけ戻った位置より後にはしない。"""
+        utts = self.store.utterances(rec.id)
+        last_end = max((u["t_end"] for u in utts), default=0.0)
+        back = (rec.position or 0.0) - self.settings.vad.max_utterance_sec - 1.0
+        return max(0.0, last_end, min(back, rec.position or 0.0))
+
+    def _resume_req(self, record_id: str, job_id: Optional[str] = None) -> dict:
+        rec = self.store.record(record_id)
+        if rec.kind != "file":
+            raise ValueError("ファイルの記録だけ続きから処理できます")
+        if rec.status == "completed":
+            raise ValueError("最後まで処理済みです")
+        if not rec.source_path or not Path(rec.source_path).is_file():
+            raise ValueError(f"元の録音ファイルが見つかりません: {rec.source_path}")
+        info = probe(Path(rec.source_path))
+        opts = rec.settings.get("file_options") or {}
+        direction = rec.settings.get("direction") or self.settings.file_direction
+        self.check_models([direction])
+        return {"id": job_id or uuid.uuid4().hex[:12], "info": info, "name": rec.name, "direction": direction,
+                "diarize": bool(opts.get("diarize", "diarization" in rec.settings)),
+                "speakers": int(opts.get("speakers") or 0), "recorded": rec.settings.get("recorded"),
+                "resume_record": rec.id}
+
+    def resume_file(self, record_id: str, wait: bool = False) -> Optional[dict]:
+        """中断した記録を続きから処理する（待機列に入れる）。同じ記録に追記する。"""
+        rec = self.store.record(record_id)
+        state = self.resume_info(rec)
+        if not state.get("possible"):
+            raise ValueError(state.get("reason") or "この記録は続きから処理できません")
+        return self._enqueue(self._resume_req(rec.id), wait)
+
     def _run_file(self, req: dict, wait: bool) -> Optional[dict]:
         info: AudioInfo = req["info"]
-        extra = {"direction": req["direction"]}
-        if req.get("recorded"):
-            extra["recorded"] = req["recorded"]
-        rec = self._new_record(req["name"] or info.path.stem, "file", extra, source_path=str(info.path.resolve()))
-        if req.get("recorded"):  # 録音日時が分かれば、発話の時刻を実際の時刻で表示する
-            rec.anchors = [[0.0, req["recorded"]["start"]]]
-            self.store.update_record(rec.id, anchors=rec.anchors)
-        job = FileJob(self._pipeline(rec, {"file": req["direction"]}), info, self._vad_factory(), self.settings.vad,
+        start = 0.0
+        if req.get("resume_record"):
+            rec = self.store.record(req["resume_record"])
+            start = self._resume_start(rec)
+            first = section_index(start, rec.interval_sec)
+            self.store.delete_sections_from(rec.id, first)  # 続きの区間は閉じ直す（要約も作り直す）
+            pipeline = self._pipeline(rec, {"file": req["direction"]})
+            pipeline.next_section = first
+            pipeline.utterance_count = len(self.store.utterances(rec.id))
+            self.store.update_record(rec.id, status="processing", message=None)
+        else:
+            extra = {"direction": req["direction"],
+                     "file_options": {"diarize": bool(req.get("diarize")), "speakers": int(req.get("speakers") or 0)}}
+            if req.get("recorded"):
+                extra["recorded"] = req["recorded"]
+            rec = self._new_record(req["name"] or info.path.stem, "file", extra, source_path=str(info.path.resolve()))
+            if req.get("recorded"):  # 録音日時が分かれば、発話の時刻を実際の時刻で表示する
+                rec.anchors = [[0.0, req["recorded"]["start"]]]
+                self.store.update_record(rec.id, anchors=rec.anchors)
+            pipeline = self._pipeline(rec, {"file": req["direction"]})
+        req["record_id"] = rec.id
+        job = FileJob(pipeline, info, self._vad_factory(), self.settings.vad,
                       diarizer_factory=self._diarizer_factory_for(req), num_speakers=req.get("speakers", 0),
-                      diarize_threshold=self.settings.diarize_threshold, job_id=req.get("id"))
+                      diarize_threshold=self.settings.diarize_threshold, job_id=req.get("id"), start=start)
         job.name = req["name"]
         self.file_job = job
+        self._current_req = req
+        self._save_queue()
 
         def run():
             job.run()
             with self._lock:
                 self.file_job = None
-            self._start_next_file()
+                if self._closing and (job.result or {}).get("status") != "completed":
+                    req["resume_record"] = rec.id  # アプリを閉じたので、次に起動したとき続きから
+                else:
+                    self._current_req = None
+                self._save_queue()
+            if not self._closing:
+                self._start_next_file()
 
         if wait:
             run()
@@ -348,6 +499,8 @@ class Engine:
 
     def _start_next_file(self) -> None:
         with self._lock:
+            if self._closing:
+                return
             if self.live and self.live.state != "stopped":
                 return
             if self._file_thread and self._file_thread.is_alive() and self.file_job:
@@ -358,6 +511,8 @@ class Engine:
                     self._run_file(req, wait=False)
                     return
                 except Exception as e:  # noqa: BLE001  1 つ失敗しても次のファイルへ進む
+                    self._current_req = None
+                    self._save_queue()
                     self.emit({"type": "file_failed", "job_id": req["id"], "name": req["name"],
                                "path": str(req["info"].path), "message": str(e)})
 
@@ -367,6 +522,7 @@ class Engine:
         if all:
             with self._lock:
                 queued, self._file_queue = self._file_queue, []
+                self._save_queue()
             for req in queued:
                 removed.append(str(req["info"].path))
                 self.emit({"type": "file_removed", "job_id": req["id"], "path": str(req["info"].path)})
@@ -383,6 +539,7 @@ class Engine:
                     break
             else:
                 raise KeyError("待機中のファイルが見つかりません（処理が始まったか、終わっています）")
+            self._save_queue()
         self.emit({"type": "file_removed", "job_id": job_id, "path": str(req["info"].path)})
         return str(req["info"].path)
 
@@ -392,17 +549,18 @@ class Engine:
         job = self.file_job
         if job is not None:
             out.append({"job_id": job.job_id, "name": getattr(job, "name", ""), "record_id": job.pipeline.record.id,
-                        "status": "held" if not job._run_ok.is_set() else "processing",
+                        "status": "held" if not job._run_ok.is_set() else "processing", "resume": bool(job.start),
                         "percent": round(job.position / job.info.duration * 100, 1) if job.info.duration else 0.0})
         with self._lock:
-            out += [{"job_id": r["id"], "name": r["name"], "status": "waiting"} for r in self._file_queue]
+            out += [{"job_id": r["id"], "name": r["name"], "status": "waiting", "resume": bool(r.get("resume_record"))}
+                    for r in self._file_queue]
         return out
 
     def wait_file(self, timeout: Optional[float] = None) -> None:
         while True:
             t = self._file_thread
             if t is None or not t.is_alive():
-                if not self._file_queue:
+                if not self._file_queue or self._closing:
                     return
                 self._start_next_file()
                 continue
@@ -625,7 +783,7 @@ class Engine:
             "id": rec.id, "name": rec.name, "kind": rec.kind, "status": rec.status,
             "created_at": rec.created_at, "folder": rec.folder, "message": rec.message,
             "source_path": rec.source_path, "duration": rec.duration,
-            "recorded": self.recorded_span(rec),
+            "recorded": self.recorded_span(rec), "resume": self.resume_info(rec),
             "speakers": sorted({u["speaker"] for u in utts if u["speaker"]}),
             "speaker_names": rec.settings.get("speaker_names", {}),
             "sections": [{
@@ -695,11 +853,16 @@ class Engine:
         return ids
 
     def close(self) -> None:
+        """アプリを閉じる。処理中のファイルは確定分を保存して止め、待機列と一緒に次回へ引き継ぐ。"""
+        self._closing = True
         if self.live and self.live.state not in ("stopped",):
             self.live.stop()
         if self.file_job:
             self.file_job.cancel()
-            self.wait_file()
+        t = self._file_thread
+        if t is not None and t.is_alive():
+            t.join()
+        self._save_queue()
         self.summaries.stop()
         self.store.close()
 
@@ -795,6 +958,8 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         if m.get("start"):
             return engine.calendar_range(m["start"], m["end"])
         return engine.calendar(m["year"], m["month"])
+    if cmd == "resume_file":
+        return engine.resume_file(m["record_id"])
     if cmd == "recorded_from_name":
         return engine.recorded_from_name(m["record_id"])
     if cmd == "recorded_from_names_preview":
