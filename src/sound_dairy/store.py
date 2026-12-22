@@ -69,6 +69,18 @@ CREATE TABLE IF NOT EXISTS sections (
     closed_at TEXT NOT NULL,
     PRIMARY KEY (record_id, idx)
 );
+CREATE TABLE IF NOT EXISTS imports (     -- 外部デバイスから取り込んだファイル
+    key TEXT PRIMARY KEY,            -- 名前|大きさ
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,            -- queued / skipped / failed
+    device TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS import_devices (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    allow INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
     t REAL NOT NULL,
@@ -160,6 +172,34 @@ class Store:
     def _q(self, sql: str, args=()) -> List[sqlite3.Row]:
         with self._lock:
             return self._db.execute(sql, args).fetchall()
+
+    # --- 外部デバイスからの取り込み ---
+    def imported_keys(self) -> set:
+        return {r["key"] for r in self._q("SELECT key FROM imports")}
+
+    def mark_imported(self, items: List[tuple], device: str) -> None:
+        """items: (key, 名前, 状態) の並び。"""
+        with self.tx() as db:
+            db.executemany("INSERT OR REPLACE INTO imports(key,name,status,device,created_at) VALUES(?,?,?,?,?)",
+                           [(k, n, s, device, now_iso()) for k, n, s in items])
+
+    def import_devices(self) -> List[dict]:
+        return [{"id": r["id"], "label": r["label"], "allow": bool(r["allow"])}
+                for r in self._q("SELECT * FROM import_devices ORDER BY label")]
+
+    def import_device(self, device: str) -> Optional[bool]:
+        """取り込んでよいか。まだ決めていなければ None。"""
+        rows = self._q("SELECT allow FROM import_devices WHERE id=?", (device,))
+        return bool(rows[0]["allow"]) if rows else None
+
+    def set_import_device(self, device: str, label: str, allow: bool) -> None:
+        with self.tx() as db:
+            db.execute("INSERT OR REPLACE INTO import_devices(id,label,allow) VALUES(?,?,?)",
+                       (device, label, int(allow)))
+
+    def forget_import_device(self, device: str) -> None:
+        with self.tx() as db:
+            db.execute("DELETE FROM import_devices WHERE id=?", (device,))
 
     # --- 記録 ---
     def create_record(self, *, name, kind, folder, interval_sec, settings, source_path=None,

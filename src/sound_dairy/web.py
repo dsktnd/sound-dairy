@@ -145,7 +145,7 @@ class WebApp:
     """画面からの操作を受けてエンジンと音声取得を動かす。"""
 
     def __init__(self, engine_factory: Callable[[Callable[[dict], None]], Engine], demo: bool = False,
-                 capture_factory=None):
+                 capture_factory=None, drives=None, import_interval: float = 3.0):
         self.hub = EventHub()
         self.demo = demo
         self.engine = engine_factory(self.hub.emit)
@@ -165,6 +165,15 @@ class WebApp:
             self.resumed_files = self.engine.resume_pending()
         except Exception as e:  # noqa: BLE001  起動は止めない
             diag.error(f"前回の続きを始められません: {e}")
+        # 外部デバイスの見張り（デモでは、試験用のドライブを渡したときだけ）
+        from .autoimport import AutoImporter, list_drives
+
+        self.importer = AutoImporter(self.engine, self.hub.emit,
+                                     drives or ((lambda: []) if demo else list_drives), import_interval)
+        self.importer.start()
+
+    def busy(self) -> bool:
+        return self.engine.busy() or self.importer.active
 
     # --- 音声の取得 ---
     def _device(self, source: str) -> Optional[str]:
@@ -420,6 +429,21 @@ class WebApp:
             except Exception:
                 Path(path).unlink(missing_ok=True)  # 対応外・破損のファイルは残さない
                 raise
+        if cmd == "import_state":
+            from .startup import autostart_enabled
+
+            return {**self.importer.state(), "autostart": autostart_enabled()}
+        if cmd == "import_answer":
+            return self.importer.answer(m["device"], m["choice"])
+        if cmd == "import_forget":
+            return self.importer.forget(m["device"])
+        if cmd == "import_rescan":
+            return self.importer.rescan()
+        if cmd == "set_autostart":
+            from .startup import autostart_enabled, set_autostart
+
+            set_autostart(bool(m.get("on")))
+            return autostart_enabled()
         if cmd == "regroup_speakers":
             path = m.get("path") or None  # 省略時は記録したときの場所のファイル
             if path is not None and not self._is_upload(path):
@@ -480,6 +504,7 @@ class WebApp:
 
     def close(self) -> None:
         self.quit_requested.set()
+        self.importer.stop()
         with self._live_lock:
             self._close_captures()
             self.engine.close()
@@ -726,6 +751,38 @@ def run(engine_factory, demo: bool = False, port: int = DEFAULT_PORT, open_brows
     "tab" は普段のブラウザのタブで開く。"""
     disable_console_quick_edit()  # 黒いウィンドウのクリックで処理が止まらないようにする
     install_warning_hook()
+    from .startup import SingleInstance
+
+    single = SingleInstance(app_root())
+    if not single.acquire():
+        url = single.running_url()
+        log("Local Transcript は既に起動しています。" + ("その画面を開きます。" if url and open_browser else ""))
+        if url and open_browser:
+            _open_running(url, app_root() / "browser", window)
+        return 0
+    try:
+        return _run(engine_factory, demo, port, open_browser, log, window, single)
+    finally:
+        single.release()
+
+
+def _open_running(url: str, profile: Path, window: str) -> None:
+    """既に動いているアプリの画面を開く（2 つ目の起動）。"""
+    import subprocess
+
+    from .appwindow import app_command, find_app_browser
+
+    browser = find_app_browser() if window == "app" else None
+    if browser is not None:
+        try:
+            subprocess.Popen(app_command(browser, url, profile, False))
+            return
+        except OSError as e:
+            diag.write(f"専用ウインドウを開けません: {e}")
+    webbrowser.open(url)
+
+
+def _run(engine_factory, demo: bool, port: int, open_browser: bool, log, window: str, single) -> int:
     app = WebApp(engine_factory, demo=demo)
     try:
         diag.configure(app.engine.root / "logs")
@@ -736,6 +793,7 @@ def run(engine_factory, demo: bool = False, port: int = DEFAULT_PORT, open_brows
         pass
     server = WebServer(app, port)
     server.start()
+    single.publish(server.url)
     log(f"Local Transcript {__version__} を起動しました" + ("（デモモード）" if demo else ""))
     log(f"データの保存先: {app.engine.root}")
     log("")
@@ -756,7 +814,7 @@ def run(engine_factory, demo: bool = False, port: int = DEFAULT_PORT, open_brows
             webbrowser.open(server.url)
 
         app_window = AppWindow(server.url, app.engine.root / "browser", closed, clients=app.hub.clients,
-                               busy=app.engine.busy, fallback=fallback, log=window_log)
+                               busy=app.busy, fallback=fallback, log=window_log)
         if not app_window.open():
             app_window = None
     if app_window:

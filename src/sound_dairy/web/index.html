@@ -25,6 +25,7 @@
 </header>
 
 <div id="notice" class="notice" hidden></div>
+<div id="import-bar" class="import-bar" role="status" hidden></div>
 
 <main>
   <!-- ライブ -->
@@ -205,6 +206,20 @@
         <button type="button" id="organize-records">これまでの記録も日付ごとに整理</button>
       </div>
 
+      <h2>外部デバイスからの自動取り込み</h2>
+      <label class="check"><input id="set-auto-import" type="checkbox">
+        録音機・USB メモリ・SD カードをつないだら、新しい録音を取り込んで文字起こしする</label>
+      <label>取り込むファイル名（* は任意の文字。複数は ; で区切る） <input id="set-import-pattern" type="text" spellcheck="false"></label>
+      <label>話者 <select id="set-import-speakers"></select></label>
+      <p class="hint wide">アプリが起動しているあいだ働きます。デバイスの中のファイルは読むだけで、変更も削除もしません。
+        録音は「記録の保存先」の日付ごとの「録音」フォルダーにコピーし、処理後も残します。翻訳は「ファイルの翻訳（既定）」に従います。</p>
+      <div class="wide">
+        <ul id="import-devices" class="import-devices"></ul>
+        <button type="button" id="import-rescan">つないであるデバイスを今すぐ確認</button>
+      </div>
+      <label class="check" id="autostart-row" hidden><input id="set-autostart" type="checkbox">
+        Windows にサインインしたとき、アプリを自動で起動する（すぐに反映）</label>
+
       <h2>認識の精度</h2>
       <label>日本語の文字起こし <select id="set-ja-asr">
         <option value="haas">日本語専用モデル（速くて正確・おすすめ）</option>
@@ -250,6 +265,17 @@
     </div>
     <pre id="models-log" class="log" hidden></pre>
   </section>
+  <dialog id="import-dialog" class="redate-dialog">
+    <h2>このデバイスの録音を取り込みますか？</h2>
+    <p id="import-ask"></p>
+    <p class="hint">「取り込む」を選ぶと、次からはつなぐだけで新しい録音を取り込みます（「設定」で取り消せます）。デバイスの中のファイルは変更も削除もしません。</p>
+    <div class="buttons">
+      <button type="button" class="primary" data-choice="allow">取り込む</button>
+      <button type="button" data-choice="new_only">今ある分は飛ばし、次の録音から</button>
+      <button type="button" data-choice="later">今回はしない</button>
+      <button type="button" data-choice="deny">このデバイスは今後も取り込まない</button>
+    </div>
+  </dialog>
 </main>
 <div id="toast" class="toast" hidden></div>
 </body>

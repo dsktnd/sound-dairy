@@ -869,6 +869,11 @@ async function loadSettings() {
   $("set-halluc-extra").value = (s.hallucination_extra || []).join("\n");
   $("set-records-dir").value = s.records_dir || "";
   $("records-path").textContent = s.records_path || "";
+  $("set-auto-import").checked = !!s.auto_import;
+  $("set-import-pattern").value = (s.import_pattern || "").split("\n").join("; ");
+  $("set-import-speakers").replaceChildren(...[...$("file-speakers").options].map((o) => el("option", { value: o.value }, o.textContent)));
+  $("set-import-speakers").value = s.import_speakers || "auto";
+  await loadImportState();
   let devices = { mic: [], pc: [] };
   try { devices = await api("devices"); } catch (e) { $("settings-msg").textContent = "入力機器の一覧を取得できません: " + e.message; }
   fillDevices($("set-mic-dev"), devices.mic, s.mic_device);
@@ -889,6 +894,8 @@ $("settings-form").addEventListener("submit", async (ev) => {
       glossary: lines("set-glossary"), replacements: lines("set-replacements"),
       hallucination_filter: $("set-halluc").checked, hallucination_extra: lines("set-halluc-extra"),
       ja_asr: $("set-ja-asr").value, records_dir: $("set-records-dir").value.trim(),
+      auto_import: $("set-auto-import").checked, import_pattern: $("set-import-pattern").value.trim(),
+      import_speakers: $("set-import-speakers").value,
     } });
     $("set-records-dir").value = s.records_dir || "";
     $("records-path").textContent = s.records_path || "";
@@ -928,6 +935,69 @@ $("reset-records").addEventListener("click", () => {
   $("settings-msg").className = "muted";
   $("settings-msg").textContent = "「保存」を押すと、既定の保存先に戻します";
 });
+
+// --- 外部デバイスからの取り込み ------------------------------------------------------
+let importBarTimer;
+function importBar(text, keep) {
+  clearTimeout(importBarTimer);
+  $("import-bar").textContent = text || "";
+  $("import-bar").hidden = !text;
+  if (text && !keep) importBarTimer = setTimeout(() => importBar(""), 20000);
+}
+const importQueue = new Map();
+function askImport(p) {
+  if (p) importQueue.set(p.device, p);
+  const dlg = $("import-dialog");
+  const next = importQueue.values().next().value;
+  if (!next) { if (dlg.open) dlg.close(); return; }
+  const span = next.first.slice(0, 10) === next.last.slice(0, 10) ? next.first.slice(0, 10) : `${next.first.slice(0, 10)} ～ ${next.last.slice(0, 10)}`;
+  const mb = next.bytes / 1048576;
+  $("import-ask").textContent = `「${next.label}」（${next.root}）に、まだ処理していない録音が ${next.count} 件あります（${span}、合計 ${mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : Math.max(1, Math.round(mb)) + " MB"}）。`;
+  dlg.dataset.device = next.device;
+  if (!dlg.open) dlg.showModal();
+}
+async function answerImport(choice) {
+  const device = $("import-dialog").dataset.device;
+  importQueue.delete(device);
+  askImport();
+  await api("import_answer", { device, choice });
+}
+$("import-dialog").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => guarded(() => answerImport(b.dataset.choice))));
+$("import-dialog").addEventListener("cancel", (e) => { e.preventDefault(); guarded(() => answerImport("later")); });
+function onImport(ev) {
+  const plug = `「${ev.label}」`;
+  if (ev.status === "ask") askImport(ev);
+  else if (ev.status === "removed") { importQueue.delete(ev.device); askImport(); }
+  else if (ev.status === "copying") importBar(`${plug}から録音をコピーしています（${ev.index}／${ev.count} 件、${ev.percent}%）。まだ取り外さないでください`, true);
+  else if (ev.status === "done") importBar(`${plug}からのコピーが終わりました。取り外せます。${ev.count} 件を文字起こしします（「ファイル」タブ）` +
+    (ev.bad ? `。${ev.bad} 件は読めませんでした` : ""));
+  else if (ev.status === "none") importBar(`${plug}に新しい録音はありません（${ev.skipped} 件は処理済み）`);
+  else if (ev.status === "failed") importBar(`${plug}から取り込めませんでした: ${ev.message}`, true);
+}
+async function loadImportState() {
+  const s = await api("import_state");
+  importQueue.clear();
+  for (const p of s.pending) importQueue.set(p.device, p);
+  askImport();
+  if (s.active) onImport({ ...s.active, status: "copying" });
+  $("import-devices").replaceChildren(...s.devices.map((d) => el("li", {},
+    `${d.label}（${d.allow ? "自動で取り込む" : "取り込まない"}） `,
+    el("button", { type: "button", class: "small", onclick: () => guarded(async () => {
+      await api("import_forget", { device: d.id });
+      await loadImportState();
+    }) }, "取り消す"))));
+  $("autostart-row").hidden = s.autostart == null;
+  $("set-autostart").checked = !!s.autostart;
+}
+$("import-rescan").addEventListener("click", () => guarded(async () => {
+  await api("import_rescan");
+  toast("デバイスを確認しています");
+}));
+$("set-autostart").addEventListener("change", () => guarded(async () => {
+  try { $("set-autostart").checked = !!await api("set_autostart", { on: $("set-autostart").checked }); }
+  catch (e) { $("set-autostart").checked = !$("set-autostart").checked; throw e; }
+  toast($("set-autostart").checked ? "サインインしたときに自動で起動します" : "自動起動をやめました");
+}));
 
 function applyDefaults() {
   const s = state.settings;
@@ -1063,6 +1133,7 @@ function onEvent(ev) {
       $("file-status").textContent = `処理中: ${ev.path.split(/[\\/]/).pop().replace(/^[0-9a-f]{8}_/, "")}（${hms(ev.duration)}）` +
         (ev.resumed_from ? `　${hms(ev.resumed_from)} から続きを処理` : "");
       break;
+    case "import": onImport(ev); break;
     case "regroup": {
       const here = state.historySelected === ev.record_id;
       if (ev.status === "processing") {
@@ -1245,4 +1316,5 @@ window.addEventListener("beforeunload", (e) => {
   if (state.info.recovered?.length) toast(`前回異常終了した記録 ${state.info.recovered.length} 件を復旧しました（履歴に「未完了」で表示）`);
   await updateReadiness();
   loadFileQueue().catch(() => {});
+  loadImportState().catch(() => {});
 })();

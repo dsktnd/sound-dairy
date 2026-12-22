@@ -154,6 +154,10 @@ class Settings:
     diarize_files: bool = True  # ファイルの文字起こしで話者を分ける（モデルがあれば）
     diarize_threshold: float = 0.5  # 大きいほど話者をまとめる（少なく数える）。0.3～0.9
     diarize_model: str = "speaker-diarization"  # models_dir 内のフォルダー名かパス
+    # 外部デバイス（録音機など）からの自動取り込み（autoimport.py）
+    auto_import: bool = True
+    import_pattern: str = "TX*_MIC*_orig.wav"  # 取り込むファイル名（* は任意の文字。複数は改行か ; で区切る）
+    import_speakers: str = "auto"  # auto / off / 3（人数）/ max4（上限）
     translation_interim_sec: float = 4.0  # 仮訳を要求する間隔（TR-02）
     mt_ja_en: str = "opus-mt-ja-en"
     mt_en_ja: str = "opus-mt-en-jap"
@@ -174,6 +178,11 @@ class Settings:
             parse_direction(getattr(self, name))
         if not 0.1 <= float(self.diarize_threshold) <= 0.95:
             raise ValueError("話者のまとめ方（diarize_threshold）は 0.1～0.95 で指定してください")
+        from .autoimport import patterns, speaker_options
+
+        speaker_options(self.import_speakers)
+        if not patterns(self.import_pattern) or any(not p.strip("*?.") for p in patterns(self.import_pattern)):
+            raise ValueError("取り込むファイル名を指定してください（例: TX*_MIC*_orig.wav）")
         if self.ja_asr not in JA_ASR_CHOICES:
             raise ValueError("日本語の認識方式は " + " / ".join(JA_ASR_CHOICES) + " のどれかです")
         for name in ("hallucination_extra", "glossary", "replacements"):
