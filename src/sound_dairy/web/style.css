@@ -306,3 +306,8 @@ body.focus .live-bar { padding: 10px 0; }
 .resume-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   padding: 6px 10px; border-radius: 6px; background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .resume-line.muted { background: none; padding: 0; }
+
+/* 話者の分け直し */
+.regroup { margin-top: 12px; font-size: 13px; }
+.regroup-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.regroup-row select { width: auto; }

@@ -32,6 +32,8 @@ class FileJob:
         diarize_threshold: float = 0.5,
         job_id: Optional[str] = None,
         start: float = 0.0,
+        max_speakers: int = 0,
+        on_turns: Optional[Callable[[list], None]] = None,
     ):
         self.pipeline = pipeline
         self.info = info
@@ -47,6 +49,8 @@ class FileJob:
         self.diarizer_factory = diarizer_factory
         self.job_id = job_id
         self.num_speakers = num_speakers
+        self.max_speakers = max_speakers
+        self.on_turns = on_turns  # 続きから処理するとき、前半の発話にも同じ話者番号を付け直す
         self.diarize_threshold = diarize_threshold
         self._changes: list = []  # 話者が替わる時刻（ここで発話を区切る）
 
@@ -112,7 +116,8 @@ class FileJob:
             import time
 
             t0 = time.monotonic()
-            turns = diarizer.process(audio, self.num_speakers, self.diarize_threshold, progress=progress)
+            turns = diarizer.process(audio, self.num_speakers, self.diarize_threshold, progress=progress,
+                                      max_speakers=self.max_speakers)
             if self._cancel.is_set():
                 return False
             n = len({x.speaker for x in turns})
@@ -123,9 +128,11 @@ class FileJob:
             self.emit({"type": "status", "message": f"話者を分けられませんでした（本文は作成します）: {e}"})
             return True
         settings = dict(rec.settings)
-        settings["diarization"] = {"speakers": n, "requested": self.num_speakers}
+        settings["diarization"] = {"speakers": n, "requested": self.num_speakers, "max": self.max_speakers}
         rec.settings = settings
         self.pipeline.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
+        if self.start and self.on_turns is not None:
+            self.on_turns(turns)
         self.pipeline.speaker_of = lambda a, b: assign(turns, a, b)
         self._changes = [t for t in speaker_changes(turns) if t > self.start]
         self.emit({"type": "speakers", "record_id": rec.id, "count": n})

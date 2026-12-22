@@ -232,6 +232,12 @@ class Store:
         with self.tx() as db:
             db.execute(f"UPDATE utterances SET {cols} WHERE id=?", (*kw.values(), utterance_id))
 
+    def set_speakers(self, record_id: str, speakers: Dict[str, Optional[int]]) -> None:
+        """発話ごとの話者番号をまとめて書き換える（途中で失敗したら元のまま）。"""
+        with self.tx() as db:
+            db.executemany("UPDATE utterances SET speaker=? WHERE id=? AND record_id=?",
+                           [(s, uid, record_id) for uid, s in speakers.items()])
+
     def utterance(self, utterance_id: str) -> sqlite3.Row:
         rows = self._q("SELECT * FROM utterances WHERE id=? OR id LIKE ?", (utterance_id, utterance_id + "%"))
         if len(rows) != 1:

@@ -27,7 +27,7 @@ class FakeDiarizer:
     calls = []
     fail = None
 
-    def process(self, audio, num_speakers=0, threshold=0.5, progress=None):
+    def process(self, audio, num_speakers=0, threshold=0.5, progress=None, max_speakers=0):
         FakeDiarizer.calls.append((len(audio), num_speakers, threshold))
         if FakeDiarizer.fail:
             raise RuntimeError(FakeDiarizer.fail)
@@ -94,7 +94,7 @@ def test_cancel_during_diarization(make_engine, conv):
     e = make_engine()
 
     class Slow(FakeDiarizer):
-        def process(self, audio, num_speakers=0, threshold=0.5, progress=None):
+        def process(self, audio, num_speakers=0, threshold=0.5, progress=None, max_speakers=0):
             e.cancel_file()
             return [] if progress(0.5) else super().process(audio, num_speakers, threshold, progress)
 
@@ -159,3 +159,105 @@ def test_download_diar_models(tmp_path, monkeypatch):
     assert sorted(p.name for p in dest.iterdir()) == ["LICENSE-segmentation.txt", "README.txt", "embedding.onnx",
                                                         "segmentation.onnx"]
     assert [p.name for p in (tmp_path / "models").iterdir()] == ["speaker-diarization"]
+
+
+def unit(*v):
+    a = np.array(v, dtype=float)
+    return a / np.linalg.norm(a)
+
+
+def test_merge_speakers():
+    from sound_dairy.diarize import merge_speakers, solo_parts
+
+    # 1・2 は同じ声、3 は別の声、4 はごく短い（3 に近い）、5 は短すぎて声の特徴なし
+    dur = {1: 60.0, 2: 30.0, 3: 50.0, 4: 1.0, 5: 0.2}
+    voices = {1: unit(1, 0.1, 0), 2: unit(1, 0.3, 0), 3: unit(0, 1, 0.2), 4: unit(0, 0.5, 1)}
+    m = merge_speakers(dur, voices)
+    assert m[1] == m[2] == m[5] and m[3] == m[4] and m[1] != m[3]
+    # 上限・人数の指定は、声が似ていなくてもその人数までまとめる
+    far = {1: unit(1, 0, 0), 2: unit(0, 1, 0), 3: unit(0, 0.5, 1)}
+    d3 = {1: 30.0, 2: 30.0, 3: 30.0}
+    assert len(set(merge_speakers(d3, far).values())) == 3
+    assert len(set(merge_speakers(d3, far, max_speakers=2).values())) == 2
+    assert len(set(merge_speakers(d3, far, max_speakers=5).values())) == 3
+    assert len(set(merge_speakers(d3, far, exact=2).values())) == 2
+    # 人数の指定では、似た声でも指定より少なくしない・ほとんど話さない人も数える
+    assert len(set(merge_speakers(dur, voices, exact=4).values())) == 4
+    assert merge_speakers({}, {}) == {}
+    assert set(merge_speakers({1: 0.2, 2: 0.1}, {}).values()) == {1}
+    parts = solo_parts([SpeakerTurn(0, 4, 1), SpeakerTurn(3, 6, 2), SpeakerTurn(5, 5.5, 1)])
+    assert parts == {1: [(0, 3)], 2: [(4, 5), (5.5, 6)]}
+
+
+class ManySpeakers(FakeDiarizer):
+    """自動では発話ごとに別人、人数・上限の指定があれば 2 人。"""
+    calls = []
+
+    def process(self, audio, num_speakers=0, threshold=0.5, progress=None, max_speakers=0):
+        ManySpeakers.calls.append((num_speakers, max_speakers))
+        if progress and progress(0.5):
+            return []
+        last = 9 if num_speakers or max_speakers else 5
+        return renumber([(0.5, 2.5, 9), (2.5, 4.5, 4), (5.5, 7.0, last)])
+
+
+def test_regroup_speakers_keeps_text_and_names(make_engine, conv, tmp_path):
+    from pathlib import Path
+
+    ManySpeakers.calls = []
+    e = make_engine(diarizer_factory=ManySpeakers)
+    rid = e.add_file(str(conv), wait=True)["record_id"]
+    before = e.rename_speakers(rid, {"1": "田中", "2": "佐藤"})
+    assert before["speakers"] == [1, 2, 3] and before["source_exists"]
+    e.regroup_speakers(rid, max_speakers=2, wait=True)
+    assert ManySpeakers.calls == [(0, 0), (0, 2)]
+    after = e.record_detail(rid)
+    assert [u["source_label"] for u in after["utterances"]] == ["田中", "佐藤", "田中"]
+    assert [(u["id"], u["text"]) for u in after["utterances"]] == [(u["id"], u["text"]) for u in before["utterances"]]
+    assert "話者3" not in Path(after["folder"], "full.txt").read_text(encoding="utf-8")
+    assert e.events[-1]["type"] == "regroup" and e.events[-1]["count"] == 2
+
+    other = write_wav(tmp_path / "別.wav", tone(3.0))
+    with pytest.raises(ValueError, match="長さが違います"):
+        e.regroup_speakers(rid, path=str(other))
+    with pytest.raises(ValueError):
+        e.regroup_speakers(rid, speakers=30)
+    conv.unlink()
+    with pytest.raises(ValueError, match="見つかりません"):
+        e.regroup_speakers(rid)
+
+
+def test_regroup_cancel_and_failure_keep_speakers(make_engine, conv):
+    e = make_engine(diarizer_factory=ManySpeakers)
+    rid = e.add_file(str(conv), wait=True)["record_id"]
+
+    class Cancel(ManySpeakers):
+        def process(self, *a, **k):
+            assert e.busy()
+            e.cancel_regroup()
+            return super().process(*a, **k)
+
+    class Fail(ManySpeakers):
+        def process(self, *a, **k):
+            raise RuntimeError("壊れた")
+
+    for factory, status in ((Cancel, "cancelled"), (Fail, "failed")):
+        e._diarizer_factory = factory
+        e.regroup_speakers(rid, speakers=2, wait=True)
+        assert e.events[-1]["status"] == status
+        assert e.record_detail(rid)["speakers"] == [1, 2, 3]
+    assert not e.busy()
+
+
+def test_resume_relabels_first_half(make_engine, conv):
+    e = make_engine(diarizer_factory=ManySpeakers)
+    rid = e.add_file(str(conv), wait=True, max_speakers=2)["record_id"]
+    first, *rest = e.store.utterances(rid)
+    with e.store.tx() as db:  # 前半だけ処理して止まった状態。前回は別の番号だった
+        for u in rest:
+            db.execute("DELETE FROM utterances WHERE id=?", (u["id"],))
+    e.store.set_speakers(rid, {first["id"]: 2})
+    e.store.update_record(rid, status="interrupted", position=2.5)
+    e.resume_file(rid, wait=True)
+    assert ManySpeakers.calls[-1] == (0, 2)  # 上限の指定も引き継ぐ
+    assert [u["speaker"] for u in e.store.utterances(rid)] == [1, 2, 1]

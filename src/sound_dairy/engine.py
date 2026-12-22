@@ -104,6 +104,8 @@ class Engine:
         self._file_queue: List[dict] = []
         self._current_req: Optional[dict] = None  # 処理中のファイル（待機列の保存用）
         self._closing = False
+        self._regroup_thread: Optional[threading.Thread] = None
+        self._regroup_cancel = threading.Event()
         self._lock = threading.RLock()
         self.recovered = self.recover()
         if start_summaries:
@@ -278,23 +280,28 @@ class Engine:
         """ライブ記録中か、処理中・処理待ちのファイルがある。"""
         live = self.live is not None and self.live.state != "stopped"
         files = (self._file_thread is not None and self._file_thread.is_alive()) or bool(self._file_queue)
-        return live or files
+        return live or files or self.regrouping()
 
     def add_file(self, path: str, name: Optional[str] = None, direction: Optional[str] = None,
-                 wait: bool = False, diarize: Optional[bool] = None, speakers: int = 0) -> Optional[dict]:
-        """speakers: 話者の人数（0 は自動）。diarize 省略時は設定（diarize_files）に従う。"""
+                 wait: bool = False, diarize: Optional[bool] = None, speakers: int = 0,
+                 max_speakers: int = 0) -> Optional[dict]:
+        """speakers: 話者の人数（0 は自動）。max_speakers: 自動のときの上限（0 はなし）。diarize 省略時は設定（diarize_files）に従う。"""
         info = probe(Path(path))  # 対応外・破損はここで理由を返す（元ファイルは変更しない）
-        if not 0 <= int(speakers) <= 20:
-            raise ValueError("話者の人数は 0（自動）～20 で指定してください")
+        self._check_speakers(speakers, max_speakers)
         from .recdate import recording_time
 
         rt = recording_time(info.path, info.duration)
         req = {"id": uuid.uuid4().hex[:12], "info": info, "name": name or info.path.stem,
                "direction": direction or self.settings.file_direction,
                "diarize": self.settings.diarize_files if diarize is None else bool(diarize),
-               "speakers": int(speakers), "recorded": rt.as_dict() if rt else None}
+               "speakers": int(speakers), "max_speakers": int(max_speakers), "recorded": rt.as_dict() if rt else None}
         self.check_models([req["direction"]])
         return self._enqueue(req, wait)
+
+    @staticmethod
+    def _check_speakers(speakers: int, max_speakers: int) -> None:
+        if not 0 <= int(speakers) <= 20 or not 0 <= int(max_speakers) <= 20:
+            raise ValueError("話者の人数は 0（自動）～20 で指定してください")
 
     def _enqueue(self, req: dict, wait: bool = False) -> Optional[dict]:
         """待機列に入れる（何も処理していなければすぐ始める）。待機列はファイルにも保存する。"""
@@ -321,6 +328,7 @@ class Engine:
     def _req_json(req: dict) -> dict:
         return {"id": req["id"], "path": str(req["info"].path), "name": req["name"], "direction": req["direction"],
                 "diarize": bool(req.get("diarize")), "speakers": int(req.get("speakers") or 0),
+                "max_speakers": int(req.get("max_speakers") or 0),
                 "recorded": req.get("recorded"), "resume_record": req.get("resume_record"),
                 "record_id": req.get("record_id")}
 
@@ -368,6 +376,7 @@ class Engine:
                 req = {"id": it.get("id") or uuid.uuid4().hex[:12], "info": info, "name": it.get("name") or info.path.stem,
                        "direction": it.get("direction") or self.settings.file_direction,
                        "diarize": bool(it.get("diarize")), "speakers": int(it.get("speakers") or 0),
+                       "max_speakers": int(it.get("max_speakers") or 0),
                        "recorded": it.get("recorded")}
                 self.check_models([req["direction"]])
                 reqs.append(req)
@@ -422,7 +431,8 @@ class Engine:
         self.check_models([direction])
         return {"id": job_id or uuid.uuid4().hex[:12], "info": info, "name": rec.name, "direction": direction,
                 "diarize": bool(opts.get("diarize", "diarization" in rec.settings)),
-                "speakers": int(opts.get("speakers") or 0), "recorded": rec.settings.get("recorded"),
+                "speakers": int(opts.get("speakers") or 0), "max_speakers": int(opts.get("max_speakers") or 0),
+                "recorded": rec.settings.get("recorded"),
                 "resume_record": rec.id}
 
     def resume_file(self, record_id: str, wait: bool = False) -> Optional[dict]:
@@ -447,7 +457,8 @@ class Engine:
             self.store.update_record(rec.id, status="processing", message=None)
         else:
             extra = {"direction": req["direction"],
-                     "file_options": {"diarize": bool(req.get("diarize")), "speakers": int(req.get("speakers") or 0)}}
+                     "file_options": {"diarize": bool(req.get("diarize")), "speakers": int(req.get("speakers") or 0),
+                                      "max_speakers": int(req.get("max_speakers") or 0)}}
             if req.get("recorded"):
                 extra["recorded"] = req["recorded"]
             rec = self._new_record(req["name"] or info.path.stem, "file", extra, source_path=str(info.path.resolve()))
@@ -458,7 +469,8 @@ class Engine:
         req["record_id"] = rec.id
         job = FileJob(pipeline, info, self._vad_factory(), self.settings.vad,
                       diarizer_factory=self._diarizer_factory_for(req), num_speakers=req.get("speakers", 0),
-                      diarize_threshold=self.settings.diarize_threshold, job_id=req.get("id"), start=start)
+                      diarize_threshold=self.settings.diarize_threshold, job_id=req.get("id"), start=start,
+                      max_speakers=req.get("max_speakers", 0), on_turns=lambda turns: self._relabel(rec, turns))
         job.name = req["name"]
         self.file_job = job
         self._current_req = req
@@ -638,6 +650,116 @@ class Engine:
         self.writer.rewrite_all(rec.id)
         return self.record_detail(rec.id)
 
+    # --- 話者の付け直し ---
+    def _relabel(self, rec, turns) -> int:
+        """記録の発話に話者を付け直し、ファイルを出力し直す。付けた名前は、いちばん長く重なる新しい番号に引き継ぐ。"""
+        from .diarize import assign
+
+        old_names = rec.settings.get("speaker_names", {})
+        votes: Dict[int, Dict[str, float]] = {}
+        new: Dict[str, Optional[int]] = {}
+        for u in self.store.utterances(rec.id):
+            spk = assign(turns, u["t_start"], u["t_end"])
+            new[u["id"]] = spk
+            if spk and u["speaker"]:
+                v = votes.setdefault(spk, {})
+                name = str(old_names.get(str(u["speaker"])) or "")
+                v[name] = v.get(name, 0.0) + u["t_end"] - u["t_start"]
+        self.store.set_speakers(rec.id, new)
+        names = {str(k): max(v, key=v.get) for k, v in votes.items()}
+        settings = dict(rec.settings)
+        settings["speaker_names"] = {k: n for k, n in names.items() if n}
+        rec.settings = settings
+        self.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
+        self.writer.rewrite_all(rec.id)
+        return len({s for s in new.values() if s})
+
+    def regrouping(self) -> bool:
+        t = self._regroup_thread
+        return t is not None and t.is_alive()
+
+    def regroup_speakers(self, record_id: str, speakers: int = 0, max_speakers: int = 0,
+                         path: Optional[str] = None, wait: bool = False,
+                         on_done: Optional[Callable[[], None]] = None) -> dict:
+        """処理済みのファイルの記録で、話者だけを判別し直す（文字起こしの本文は変えない）。
+        path: 元の録音ファイル（省略時は記録したときの場所）。"""
+        self._check_speakers(speakers, max_speakers)
+        rec = self.store.record(record_id)
+        if rec.kind != "file":
+            raise ValueError("ファイルの記録だけ話者を分け直せます")
+        source = Path(path or rec.source_path or "")
+        if not source.is_file():
+            raise ValueError("元の録音ファイルが見つかりません。ファイルを選んでください")
+        info = probe(source)
+        if rec.duration and info.duration and abs(info.duration - rec.duration) > max(1.0, rec.duration * 0.002):
+            raise ValueError(f"録音の長さが違います（記録 {rec.duration:.0f} 秒、選んだファイル {info.duration:.0f} 秒）。"
+                             "元の録音ファイルを選んでください")
+        factory = self._diarizer_factory_for({"diarize": True})
+        if factory is None:
+            raise ValueError("話者分離のモデルが未導入です（「モデル」で取得できます）")
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("終了処理中です")
+            if self.busy():
+                raise RuntimeError("記録中・処理中のものが終わってから実行してください")
+            self._regroup_cancel.clear()
+            t = threading.Thread(target=self._regroup, name="regroup", daemon=True,
+                                 args=(rec.id, info, factory, int(speakers), int(max_speakers), on_done))
+            self._regroup_thread = t
+            t.start()
+        if wait:
+            t.join()
+        return {"record_id": rec.id}
+
+    def cancel_regroup(self) -> None:
+        self._regroup_cancel.set()
+
+    def _regroup(self, rid: str, info: AudioInfo, factory, speakers: int, max_speakers: int, on_done) -> None:
+        import numpy as np
+
+        from .audio_io import iter_pcm
+
+        stop = self._regroup_cancel
+        ev = {"type": "regroup", "record_id": rid}
+        last = [-1]
+
+        def progress(frac: float) -> bool:
+            while self.live is not None and self.live.state != "stopped" and not stop.is_set():
+                stop.wait(0.5)  # ライブ記録を優先する
+            pct = int(frac * 100)
+            if pct != last[0]:
+                last[0] = pct
+                self.emit({**ev, "status": "processing", "percent": pct})
+            return stop.is_set()
+
+        try:
+            progress(0.0)
+            blocks = []
+            for b in iter_pcm(info.path):
+                if stop.is_set():
+                    break
+                blocks.append(b)
+            turns = []
+            if blocks and not stop.is_set():
+                turns = factory().process(np.concatenate(blocks), speakers, self.settings.diarize_threshold,
+                                          progress=progress, max_speakers=max_speakers)
+            if stop.is_set():
+                self.emit({**ev, "status": "cancelled"})
+                return
+            if not turns:
+                raise RuntimeError("話者を検出できませんでした")
+            rec = self.store.record(rid)
+            rec.settings = {**rec.settings, "diarization": {"speakers": len({t.speaker for t in turns}),
+                                                            "requested": speakers, "max": max_speakers}}
+            count = self._relabel(rec, turns)
+            self.emit({**ev, "status": "done", "count": count})
+        except Exception as e:  # noqa: BLE001  失敗しても元の話者のまま残る
+            diag.error(f"話者の分け直しに失敗: {type(e).__name__}: {e}")
+            self.emit({**ev, "status": "failed", "message": str(e)})
+        finally:
+            if on_done is not None:
+                on_done()
+
     # --- 録音日時・カレンダー ---
     def set_recorded_at(self, record_id: str, start: Optional[str]) -> dict:
         """ファイルの記録の録音開始日時を直す（空なら「不明」に戻す）。発話の時刻とファイルも直す。"""
@@ -785,6 +907,8 @@ class Engine:
             "source_path": rec.source_path, "duration": rec.duration,
             "recorded": self.recorded_span(rec), "resume": self.resume_info(rec),
             "speakers": sorted({u["speaker"] for u in utts if u["speaker"]}),
+            "source_exists": bool(rec.source_path and Path(rec.source_path).is_file()),
+            "diarization": rec.settings.get("diarization"),
             "speaker_names": rec.settings.get("speaker_names", {}),
             "sections": [{
                 "idx": s["idx"], "t_start": s["t_start"], "t_end": s["t_end"],
@@ -855,6 +979,9 @@ class Engine:
     def close(self) -> None:
         """アプリを閉じる。処理中のファイルは確定分を保存して止め、待機列と一緒に次回へ引き継ぐ。"""
         self._closing = True
+        self._regroup_cancel.set()
+        if self.regrouping():
+            self._regroup_thread.join()
         if self.live and self.live.state not in ("stopped",):
             self.live.stop()
         if self.file_job:
@@ -943,7 +1070,13 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         return {"duration": i.duration, "codec": i.codec, "container": i.container}
     if cmd == "add_file":
         return engine.add_file(m["path"], m.get("name"), m.get("direction"),
-                               diarize=m.get("diarize"), speakers=int(m.get("speakers") or 0))
+                               diarize=m.get("diarize"), speakers=int(m.get("speakers") or 0),
+                               max_speakers=int(m.get("max_speakers") or 0))
+    if cmd == "regroup_speakers":
+        return engine.regroup_speakers(m["record_id"], int(m.get("speakers") or 0),
+                                       int(m.get("max_speakers") or 0), m.get("path"))
+    if cmd == "cancel_regroup":
+        return engine.cancel_regroup()
     if cmd == "rename_speakers":
         return engine.rename_speakers(m["record_id"], m.get("names") or {})
     if cmd == "cancel_file":

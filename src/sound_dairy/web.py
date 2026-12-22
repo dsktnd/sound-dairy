@@ -54,7 +54,7 @@ PASS_THROUGH = {
     "set_direction", "mute", "check_file", "file_queue", "history", "retranslate", "rerun_summary",
     "export", "delete_preview", "delete", "record", "settings_get", "settings_set", "models",
     "models_import", "models_reload", "status", "rename_speakers", "calendar", "set_recorded_at",
-    "recorded_from_name", "recorded_from_names_preview", "recorded_from_names_apply", "resume_file",
+    "recorded_from_name", "recorded_from_names_preview", "recorded_from_names_apply", "resume_file", "cancel_regroup",
 }
 
 
@@ -419,6 +419,21 @@ class WebApp:
                 return _dispatch(e, "add_file", m)
             except Exception:
                 Path(path).unlink(missing_ok=True)  # 対応外・破損のファイルは残さない
+                raise
+        if cmd == "regroup_speakers":
+            path = m.get("path") or None  # 省略時は記録したときの場所のファイル
+            if path is not None and not self._is_upload(path):
+                raise ValueError("画面から受け取ったファイルだけを処理できます")
+
+            def cleanup():
+                if path is not None:
+                    Path(path).unlink(missing_ok=True)
+
+            try:
+                return e.regroup_speakers(m["record_id"], int(m.get("speakers") or 0),
+                                          int(m.get("max_speakers") or 0), path, on_done=cleanup)
+            except Exception:
+                cleanup()
                 raise
         if cmd in ("remove_queued", "cancel_file"):
             removed = _dispatch(e, cmd, m)  # 取り消した受け取りファイルは残さない

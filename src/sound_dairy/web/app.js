@@ -370,13 +370,17 @@ function jobByRecord(recordId) {
   for (const [id, j] of fileJobs) if (j.record_id === recordId) return id;
   return null;
 }
+// 人数の選択肢（auto・off・3・max4 など）→ 処理に渡す値
+function speakerCount(v) {
+  return { speakers: Number(v) || 0, max_speakers: v.startsWith("max") ? Number(v.slice(3)) : 0 };
+}
 async function addFiles(files) {
   files = [...files];
   if (!files.length) throw new Error("ファイルを選んでください");
   const single = files.length === 1;
   const baseName = $("file-name").value.trim();
   const sp = $("file-speakers").value;
-  const opts = { direction: $("dir-file").value, diarize: sp !== "off", speakers: sp === "auto" || sp === "off" ? 0 : Number(sp) };
+  const opts = { direction: $("dir-file").value, diarize: sp !== "off", ...speakerCount(sp) };
   $("file-input").value = "";
   $("file-name").value = "";
   // 先に一覧へ並べ、1 つずつ受け取って待機列に入れる（処理は受け取った順）
@@ -724,7 +728,7 @@ function renderSummary(sec) {
 
 // 話者分離の「話者1」などに名前を付ける
 function speakerEditor(d) {
-  if (!d.speakers || !d.speakers.length) return el("div", {});
+  if (!d.speakers || !d.speakers.length) return el("div", {}, regroupLine(d));
   const inputs = d.speakers.map((n) => el("input", { value: (d.speaker_names || {})[String(n)] || "",
                                                     placeholder: `話者${n}`, maxlength: "40", "data-speaker": String(n) }));
   const save = el("button", { class: "small", onclick: () => guarded(async () => {
@@ -736,7 +740,46 @@ function speakerEditor(d) {
   }) }, "名前を保存");
   return el("div", { class: "speakers panel" },
     el("div", { class: "muted" }, `話者（${d.speakers.length} 人を検出）: 名前を付けると本文とファイルに反映します`),
-    el("div", { class: "speaker-inputs" }, ...d.speakers.map((n, i) => el("label", {}, `話者${n}`, inputs[i])), save));
+    el("div", { class: "speaker-inputs" }, ...d.speakers.map((n, i) => el("label", {}, `話者${n}`, inputs[i])), save),
+    regroupLine(d));
+}
+
+// 処理済みの記録で、話者だけを分け直す（本文は変えない）
+function regroupLine(d) {
+  if (d.kind !== "file" || !["completed", "interrupted", "incomplete"].includes(d.status)) return null;
+  const select = el("select", { id: "regroup-count", "aria-label": "話者の人数" },
+    [...$("file-speakers").options].filter((o) => o.value !== "off")
+      .map((o) => el("option", { value: o.value }, o.value === "auto" ? "人数は自動" : o.textContent.replace(/^分ける（(.*)）$/, "$1"))));
+  const picker = el("input", { type: "file", id: "regroup-file", accept: $("file-input").accept, hidden: true });
+  const status = el("span", { class: "muted", id: "regroup-status" });
+  const running = state.regroup === d.id;
+  const start = el("button", { class: "small", id: "regroup-start", disabled: !!state.regroup }, "話者を分け直す");
+  const cancel = el("button", { class: "small danger", id: "regroup-cancel", hidden: !running,
+                                onclick: () => guarded(() => api("cancel_regroup")) }, "中止");
+  const run = async (file) => {
+    state.regroup = d.id;
+    start.disabled = true;
+    try {
+      let path = null;
+      if (file) path = (await upload(file, (p) => { status.textContent = `ファイルを読み込み中 ${Math.round(p * 100)}%`; })).path;
+      status.textContent = "話者を判別中";
+      cancel.hidden = false;
+      await api("regroup_speakers", { record_id: d.id, path, ...speakerCount(select.value) });
+    } catch (e) {
+      state.regroup = null;
+      start.disabled = false;
+      cancel.hidden = true;
+      status.textContent = "";
+      throw e;
+    }
+  };
+  start.addEventListener("click", () => (d.source_exists ? guarded(() => run(null)) : picker.click()));
+  picker.addEventListener("change", () => { const f = picker.files[0]; picker.value = ""; if (f) guarded(() => run(f)); });
+  if (running) status.textContent = "話者を判別中";
+  return el("div", { class: "regroup" },
+    el("div", { class: "regroup-row" }, select, start, cancel, picker, status),
+    el("div", { class: "muted" }, "本文はそのままで、話者だけを判別し直します。" +
+      (d.source_exists ? "" : "押すとファイルの選択画面が開くので、元の録音ファイルを選んでください。")));
 }
 
 // 中断・未完了のファイルを続きから処理する（同じ記録に追記する）
@@ -1012,6 +1055,18 @@ function onEvent(ev) {
       $("file-status").textContent = `処理中: ${ev.path.split(/[\\/]/).pop().replace(/^[0-9a-f]{8}_/, "")}（${hms(ev.duration)}）` +
         (ev.resumed_from ? `　${hms(ev.resumed_from)} から続きを処理` : "");
       break;
+    case "regroup": {
+      const here = state.historySelected === ev.record_id;
+      if (ev.status === "processing") {
+        if (here && $("regroup-status")) $("regroup-status").textContent = `話者を判別中 ${ev.percent}%`;
+        break;
+      }
+      state.regroup = null;
+      toast(ev.status === "done" ? `話者を ${ev.count} 人に分け直しました` :
+        ev.status === "cancelled" ? "話者の分け直しを中止しました（元のままです）" : `話者を分け直せませんでした: ${ev.message}`);
+      if (state.historySelected) guarded(() => showRecord(state.historySelected));
+      break;
+    }
     case "speakers":
       if (ev.record_id === state.fileRecord) toast(`${ev.count} 人の話者を検出しました。文字起こしを始めます`);
       break;
@@ -1148,7 +1203,7 @@ window.addEventListener("beforeunload", (e) => {
   if (quitting) return;
   const live = state.liveState === "listening" || state.liveState === "paused";
   const files = [...fileJobs.values()].some((x) => ["waiting", "processing", "held", "uploading"].includes(x.status));
-  if (live || files) { e.preventDefault(); e.returnValue = ""; }
+  if (live || files || state.regroup) { e.preventDefault(); e.returnValue = ""; }
 });
 
 // --- 起動 -------------------------------------------------------------------------

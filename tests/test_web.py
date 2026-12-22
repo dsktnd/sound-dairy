@@ -344,3 +344,33 @@ def test_uploads_survive_restart_for_resume(tmp_path):
         assert not kept.exists()  # 最後まで処理したら消す
     finally:
         app2.close()
+
+
+def test_regroup_speakers_from_screen(web, tmp_path):
+    from sound_dairy.diarize import SpeakerTurn
+
+    class Fake:
+        def process(self, audio, num_speakers=0, threshold=0.5, progress=None, max_speakers=0):
+            return [SpeakerTurn(0.0, 10.0, 1)]
+
+    app, server, events = web
+    app.engine._diarizer_factory = Fake
+    wav = write_wav(tmp_path / "a.wav", np.concatenate([silence(1), tone(2), silence(1)]))
+
+    def up():
+        return request(server, "POST", "/api/upload?name=a.wav", wav.read_bytes(),
+                       headers={"Content-Type": "application/octet-stream"})[1]["result"]["path"]
+
+    assert cmd(server, "add_file", path=up(), name="a", direction="off-ja", diarize=False)["ok"]
+    rid = wait_for(events, lambda e: e["type"] == "record_finished")["record_id"]
+    app.engine.wait_file()
+    d = cmd(server, "record", record_id=rid)["result"]
+    assert d["speakers"] == [] and d["source_exists"] is False
+    assert not cmd(server, "regroup_speakers", record_id=rid)["ok"]  # 元のファイルがない
+    assert not cmd(server, "regroup_speakers", record_id=rid, path=str(wav))["ok"]  # 受け取ったもの以外は不可
+    path = up()
+    assert cmd(server, "regroup_speakers", record_id=rid, path=path, max_speakers=3)["ok"]
+    assert wait_for(events, lambda e: e["type"] == "regroup" and e["status"] != "processing")["status"] == "done"
+    app.engine._regroup_thread.join(5)
+    assert cmd(server, "record", record_id=rid)["result"]["speakers"] == [1]
+    assert wav.exists() and not Path(path).exists()  # 受け取ったコピーだけを消す
