@@ -1,6 +1,7 @@
 """話者分離（ファイル）: 話者の付け方、話者交代での区切り、名前の付け替え、モデルの取得。"""
 
 import sqlite3
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -340,3 +341,39 @@ def test_process_joins_windows_and_stops():
     assert d.process(np.zeros(30 * sr)) == []
     assert d.process(audio, progress=lambda p: p > 0.2) == []  # 中止
     assert [t.speaker for t in d.process(np.zeros(100))] == [1]
+
+
+def test_delete_waits_for_summary_being_written(make_engine, conv, monkeypatch):
+    """要約の書き込み中に記録を消しても失敗せず（Windows）、ファイルも残らない。"""
+    import threading
+
+    from sound_dairy import output
+
+    e = make_engine()
+    rid = e.add_file(str(conv), wait=True)["record_id"]
+    assert e.summaries.wait_idle(5)
+    folder = Path(e.store.record(rid).folder)
+    writing, go, order = threading.Event(), threading.Event(), []
+    real = output.atomic_write
+
+    def slow(path, text):
+        writing.set()
+        go.wait(5)
+        real(path, text)
+        order.append("written")
+
+    monkeypatch.setattr(output, "atomic_write", slow)
+    w = threading.Thread(target=e.writer.write_summary, args=(rid, 1))
+    w.start()
+    assert writing.wait(5)
+    d = threading.Thread(target=lambda: (e.delete(rid), order.append("deleted")))
+    d.start()
+    d.join(0.3)
+    assert d.is_alive()  # 書き終わるまで待っている
+    go.set()
+    w.join(5)
+    d.join(5)
+    assert order == ["written", "deleted"] and not folder.exists()
+    # 削除済みの記録の要約は、何もせずに終わる（要約の処理を止めない）
+    n = len(e.events)
+    assert e.summaries.run_job(rid, 1) is False and len(e.events) == n

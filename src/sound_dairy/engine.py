@@ -630,16 +630,18 @@ class Engine:
         return self.writer.files_for(self.store.record(record_id))
 
     def delete(self, record_id: str) -> List[Path]:
-        rec = self.store.record(record_id)
-        files = self.writer.files_for(rec)
-        for f in files:
-            f.unlink(missing_ok=True)
-        try:
-            Path(rec.folder).rmdir()
-        except OSError:
-            pass
-        self.writer.remove_empty_day(Path(rec.folder).parent)
-        self.store.delete_record(rec.id)
+        # 要約などの書き出しと重なると、Windows では書き込み中のファイルを消せずに失敗する
+        with self.writer.lock:
+            rec = self.store.record(record_id)
+            files = self.writer.files_for(rec)
+            for f in files:
+                f.unlink(missing_ok=True)
+            try:
+                Path(rec.folder).rmdir()
+            except OSError:
+                pass
+            self.writer.remove_empty_day(Path(rec.folder).parent)
+            self.store.delete_record(rec.id)
         return files
 
     # --- 日付ごとのフォルダー ---

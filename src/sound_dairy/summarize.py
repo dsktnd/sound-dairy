@@ -191,8 +191,18 @@ class SummaryService:
                 self.run_job(job["record_id"], job["idx"])
             self._idle.set()
 
+    def _deleted(self, record_id: str) -> bool:
+        try:
+            self.store.record(record_id)
+            return False
+        except KeyError:
+            return True
+
     def run_job(self, record_id: str, idx: int) -> bool:
-        rec = self.store.record(record_id)
+        try:
+            rec = self.store.record(record_id)
+        except KeyError:  # 始める直前に記録が削除された
+            return False
         utts = self.store.utterances(record_id, idx)
         if not utts:
             self.store.set_summary(record_id, idx, "none")
@@ -209,6 +219,8 @@ class SummaryService:
             self.emit({"type": "summary_done", "record_id": record_id, "section": idx, "path": str(path)})
             return True
         except Exception as e:  # noqa: BLE001  失敗しても本文は保持し、後から再実行できる
+            if self._deleted(record_id):  # 要約を作っているあいだに記録が削除された
+                return False
             self.store.set_summary(record_id, idx, "failed", error=str(e))
             self.emit({"type": "summary_failed", "record_id": record_id, "section": idx, "error": str(e)})
             return False
