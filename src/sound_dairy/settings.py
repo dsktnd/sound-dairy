@@ -154,6 +154,7 @@ class Settings:
     diarize_files: bool = True  # ファイルの文字起こしで話者を分ける（モデルがあれば）
     diarize_threshold: float = 0.5  # 大きいほど話者をまとめる（少なく数える）。0.3～0.9
     diarize_model: str = "speaker-diarization"  # models_dir 内のフォルダー名かパス
+    my_name: str = "自分"  # 登録した自分の声が見つかった話者に付ける名前（myvoice.py）
     # 外部デバイス（録音機など）からの自動取り込み（autoimport.py）
     auto_import: bool = True
     import_pattern: str = "TX*_MIC*_orig.wav"  # 取り込むファイル名（* は任意の文字。複数は改行か ; で区切る）
@@ -178,6 +179,10 @@ class Settings:
             parse_direction(getattr(self, name))
         if not 0.1 <= float(self.diarize_threshold) <= 0.95:
             raise ValueError("話者のまとめ方（diarize_threshold）は 0.1～0.95 で指定してください")
+        name = " ".join(str(self.my_name or "").split())
+        if not name or len(name) > 40:
+            raise ValueError("自分の表示名は 1～40 文字で指定してください")
+        self.my_name = name
         from .autoimport import patterns, speaker_options
 
         speaker_options(self.import_speakers)

@@ -220,6 +220,16 @@
       <label class="check" id="autostart-row" hidden><input id="set-autostart" type="checkbox">
         Windows にサインインしたとき、アプリを自動で起動する（すぐに反映）</label>
 
+      <h2>自分の声</h2>
+      <label>自分の表示名 <input id="set-my-name" type="text" maxlength="40"></label>
+      <p class="hint wide">「履歴」で自分の話者を選んで「この声を自分として登録」を押すと、次の録音からこの名前を自動で付けます。
+        確信が持てないときは付けません。場面の違う録音からいくつか登録すると、見つけやすくなります（10 件まで）。</p>
+      <div class="wide">
+        <ul id="my-voices" class="import-devices"></ul>
+        <button type="button" id="my-voice-clear">声の特徴をすべて削除</button>
+        <p class="hint">声の特徴は、録音に出てくる全員の分をこの PC の中だけに保存します。記録を消すと、その記録の分も消えます。</p>
+      </div>
+
       <h2>認識の精度</h2>
       <label>日本語の文字起こし <select id="set-ja-asr">
         <option value="haas">日本語専用モデル（速くて正確・おすすめ）</option>

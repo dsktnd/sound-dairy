@@ -55,6 +55,7 @@ PASS_THROUGH = {
     "export", "delete_preview", "delete", "record", "settings_get", "settings_set", "models",
     "models_import", "models_reload", "status", "rename_speakers", "calendar", "set_recorded_at",
     "recorded_from_name", "recorded_from_names_preview", "recorded_from_names_apply", "resume_file", "organize_preview", "organize_apply", "cancel_regroup",
+    "my_voice_state", "my_voice_add", "my_voice_remove", "my_voice_clear",
 }
 
 

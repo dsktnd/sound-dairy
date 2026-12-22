@@ -203,6 +203,9 @@ class SpeakerDiarizer:
         opts.intra_op_num_threads = min(4, self.threads)
         self._seg = onnxruntime.InferenceSession(str(files["segmentation"]), opts, providers=["CPUExecutionProvider"])
         self.timing: Dict[str, float] = {}  # 段階ごとの時間（診断ログ用）
+        # 直前の process の結果。話者番号: (1 人だけで話した秒数, 声の特徴)。自分の声との照合に使う
+        self.voices: Dict[int, tuple] = {}
+        self.voice_model = f"embedding-{files['embedding'].stat().st_size}"  # 別のモデルの特徴とは比べない
 
     # --- 声の特徴 ---
     def _embed_all(self, audio: np.ndarray, jobs: Sequence[List[tuple]], step: Callable[[float], None]):
@@ -285,6 +288,7 @@ class SpeakerDiarizer:
                 progress: Optional[Callable[[float], bool]] = None, max_speakers: int = 0) -> List[SpeakerTurn]:
         """16 kHz モノラルの音声全体を処理する。progress(割合) が True を返したら中止する。
         num_speakers: 話者の人数（0 は自動）。max_speakers: 自動のときの上限（0 はなし）。"""
+        self.voices = {}
         audio = np.ascontiguousarray(np.asarray(audio, dtype=np.float32))
         if len(audio) < RATE:  # 1 秒未満は 1 人とみなす
             return [SpeakerTurn(0.0, len(audio) / RATE, 1)] if len(audio) else []
@@ -385,9 +389,21 @@ class SpeakerDiarizer:
             for k in range(len(centers)):
                 if k not in to:
                     to[k] = to[shown[int((centers[shown] @ centers[k]).argmax())]]
-            turns = turns_of([to[k] for k in labels], len(centers))
+            labels = [to[k] for k in labels]
+            turns = turns_of(labels, len(centers))
+        result = renumber([(t.start, t.end, t.speaker) for t in turns])
+        number = {old.speaker: new.speaker for old, new in
+                  zip(sorted(turns, key=lambda t: (t.start, t.end)), result)}
+        for k, n in number.items():
+            mine = [p for p, label in zip(pieces, labels) if label == k]
+            v = sum(p.voice * p.seconds for p in mine) if mine else np.zeros(1)
+            if np.linalg.norm(v) > 0:
+                # 窓は重なっているので、秒数は窓の重なりの分だけ割り引く
+                sec = min(sum(p.seconds for p in mine) * HOP / WINDOW,
+                          sum(t.end - t.start for t in turns if t.speaker == k))
+                self.voices[n] = (sec, v / np.linalg.norm(v))
         lap("まとめ")
-        return renumber([(t.start, t.end, t.speaker) for t in turns])
+        return result
 
 
 def speaker_name(n, names: Optional[dict] = None) -> str:

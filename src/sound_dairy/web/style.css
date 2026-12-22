@@ -91,6 +91,7 @@ table.models th, table.models td { text-align: left; padding: 6px 8px; border-bo
          padding: 8px 16px; border-radius: 6px; font-size: 14px; backdrop-filter: blur(4px); max-width: 90vw; }
 
 .speakers { margin: 8px 0; }
+.my-voice { margin-top: 10px; }
 .speaker-inputs { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: flex-end; margin-top: 6px; }
 .speaker-inputs label { display: flex; flex-direction: column; font-size: 13px; }
 .speaker-inputs input { width: 140px; }

@@ -81,6 +81,23 @@ CREATE TABLE IF NOT EXISTS import_devices (
     label TEXT NOT NULL,
     allow INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS speaker_voices (  -- 記録の中の話者ごとの声の特徴（自分の声の登録に使う）
+    record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+    speaker INTEGER NOT NULL,
+    seconds REAL NOT NULL,
+    model TEXT NOT NULL,
+    vec BLOB NOT NULL,               -- float32 の並び
+    PRIMARY KEY (record_id, speaker)
+);
+CREATE TABLE IF NOT EXISTS my_voices (       -- 登録した自分の声
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id TEXT NOT NULL,         -- 登録に使った記録（記録を消しても登録は残す）
+    label TEXT NOT NULL,
+    seconds REAL NOT NULL,
+    model TEXT NOT NULL,
+    vec BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
     t REAL NOT NULL,
@@ -94,6 +111,18 @@ CREATE TABLE IF NOT EXISTS events (
 
 def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _pack(vec) -> bytes:
+    import numpy as np
+
+    return np.asarray(vec, dtype="<f4").tobytes()
+
+
+def _unpack(blob: bytes):
+    import numpy as np
+
+    return np.frombuffer(blob, dtype="<f4").astype(np.float64)
 
 
 @dataclass
@@ -200,6 +229,40 @@ class Store:
     def forget_import_device(self, device: str) -> None:
         with self.tx() as db:
             db.execute("DELETE FROM import_devices WHERE id=?", (device,))
+
+    # --- 声の特徴 ---
+    def set_speaker_voices(self, record_id: str, voices: Dict[int, tuple], model: str) -> None:
+        with self.tx() as db:
+            db.execute("DELETE FROM speaker_voices WHERE record_id=?", (record_id,))
+            db.executemany("INSERT INTO speaker_voices(record_id,speaker,seconds,model,vec) VALUES(?,?,?,?,?)",
+                           [(record_id, int(k), float(sec), model, _pack(v)) for k, (sec, v) in voices.items()])
+
+    def speaker_voices(self, record_id: str) -> List[dict]:
+        return [{"speaker": r["speaker"], "seconds": r["seconds"], "model": r["model"], "vec": _unpack(r["vec"])}
+                for r in self._q("SELECT * FROM speaker_voices WHERE record_id=? ORDER BY speaker", (record_id,))]
+
+    def add_my_voice(self, record_id: str, label: str, seconds: float, model: str, vec, keep: int) -> None:
+        """自分の声を加える。同じ記録からの登録は置き換え、keep 個を超えたら古いものから消す。"""
+        with self.tx() as db:
+            db.execute("DELETE FROM my_voices WHERE record_id=?", (record_id,))
+            db.execute("INSERT INTO my_voices(record_id,label,seconds,model,vec,created_at) VALUES(?,?,?,?,?,?)",
+                       (record_id, label, float(seconds), model, _pack(vec), now_iso()))
+            db.execute("DELETE FROM my_voices WHERE id NOT IN (SELECT id FROM my_voices ORDER BY id DESC LIMIT ?)",
+                       (keep,))
+
+    def my_voices(self) -> List[dict]:
+        return [{**{k: r[k] for k in ("id", "record_id", "label", "seconds", "model", "created_at")},
+                 "vec": _unpack(r["vec"])} for r in self._q("SELECT * FROM my_voices ORDER BY id")]
+
+    def remove_my_voice(self, voice_id: int) -> None:
+        with self.tx() as db:
+            db.execute("DELETE FROM my_voices WHERE id=?", (int(voice_id),))
+
+    def clear_voices(self) -> None:
+        """登録した自分の声と、記録ごとに保存した全員の声の特徴を消す。"""
+        with self.tx() as db:
+            db.execute("DELETE FROM my_voices")
+            db.execute("DELETE FROM speaker_voices")
 
     # --- 記録 ---
     def create_record(self, *, name, kind, folder, interval_sec, settings, source_path=None,

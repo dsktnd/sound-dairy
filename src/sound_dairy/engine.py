@@ -472,7 +472,7 @@ class Engine:
         job = FileJob(pipeline, info, self._vad_factory(), self.settings.vad,
                       diarizer_factory=self._diarizer_factory_for(req), num_speakers=req.get("speakers", 0),
                       diarize_threshold=self.settings.diarize_threshold, job_id=req.get("id"), start=start,
-                      max_speakers=req.get("max_speakers", 0), on_turns=lambda turns: self._relabel(rec, turns))
+                      max_speakers=req.get("max_speakers", 0), on_turns=lambda *a: self._speakers_found(rec, *a))
         job.name = req["name"]
         job.on_hold = self._sync_summaries
         self.file_job = job
@@ -691,16 +691,89 @@ class Engine:
                 clean[k] = v
         settings = dict(rec.settings)
         settings["speaker_names"] = clean
+        me = settings.get("me") or {}
+        if me.get("auto") and clean.get(str(me["speaker"])) != rec.settings.get("speaker_names", {}).get(str(me["speaker"])):
+            # 自動で付けた名前を直した。分け直しても、この記録には自動で付けない
+            settings["me"] = {"off": True}
         self.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
         self.writer.rewrite_all(rec.id)
         return self.record_detail(rec.id)
 
     # --- 話者の付け直し ---
-    def _relabel(self, rec, turns) -> int:
+    def _speakers_found(self, rec, turns, voices: dict, model: str, resumed: bool) -> None:
+        """ファイルの話者の判別が済んだとき（文字起こしの前）。"""
+        if resumed:
+            self._relabel(rec, turns, voices, model)
+            return
+        self.store.set_speaker_voices(rec.id, voices, model)
+        settings = dict(rec.settings)
+        if self._name_me(settings, voices, model):
+            rec.settings = settings
+            self.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
+
+    # --- 自分の声 ---
+    def _name_me(self, settings: dict, voices: dict, model: str) -> bool:
+        """登録した自分の声に十分近い話者に、自分の名前を付ける。手で付けた名前は変えない。"""
+        from .myvoice import find_me
+
+        names = dict(settings.get("speaker_names") or {})
+        if (settings.get("me") or {}).get("off") or self.settings.my_name in names.values():
+            return False
+        found = find_me(voices, [v["vec"] for v in self.store.my_voices() if v["model"] == model])
+        if found is None or names.get(str(found[0])):
+            return False
+        names[str(found[0])] = self.settings.my_name
+        settings["speaker_names"] = names
+        settings["me"] = {"speaker": found[0], "score": round(found[1], 2), "auto": True}
+        return True
+
+    def my_voice_state(self) -> dict:
+        return {"name": self.settings.my_name,
+                "voices": [{k: v[k] for k in ("id", "label", "seconds", "created_at")} for v in self.store.my_voices()]}
+
+    def my_voice_add(self, record_id: str, speaker: int) -> dict:
+        """記録の中の話者の声を自分として登録し、この記録の話者にも名前を付ける。"""
+        from .myvoice import MAX_SAMPLES, MIN_SECONDS, UNLIKE, similarity
+
+        rec = self.store.record(record_id)
+        if rec.status in ("processing", "held", "running", "paused") or self.regrouping():
+            raise RuntimeError("処理が終わってから登録してください")
+        voice = next((v for v in self.store.speaker_voices(rec.id) if v["speaker"] == int(speaker)), None)
+        if voice is None:
+            raise ValueError("この記録には声の特徴がありません。「話者を分け直す」のあとで登録してください")
+        if voice["seconds"] < MIN_SECONDS:
+            raise ValueError(f"この話者の声は短すぎます。1 人で {MIN_SECONDS:.0f} 秒以上話している録音で登録してください")
+        near = similarity(voice["vec"], [v["vec"] for v in self.store.my_voices()
+                                         if v["model"] == voice["model"] and v["record_id"] != rec.id])
+        self.store.add_my_voice(rec.id, rec.name, voice["seconds"], voice["model"], voice["vec"], MAX_SAMPLES)
+        name = self.settings.my_name
+        settings = dict(rec.settings)
+        old = settings.get("me") or {}
+        names = {k: n for k, n in (settings.get("speaker_names") or {}).items()
+                 if n != name and not (old.get("auto") and k == str(old["speaker"]))}
+        names[str(int(speaker))] = name
+        settings["speaker_names"] = names
+        settings["me"] = {"speaker": int(speaker), "auto": False}
+        self.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
+        self.writer.rewrite_all(rec.id)
+        return {**self.my_voice_state(), "unlike": near is not None and near < UNLIKE}
+
+    def my_voice_remove(self, voice_id: int) -> dict:
+        self.store.remove_my_voice(voice_id)
+        return self.my_voice_state()
+
+    def my_voice_clear(self) -> dict:
+        self.store.clear_voices()
+        return self.my_voice_state()
+
+    def _relabel(self, rec, turns, voices: Optional[dict] = None, model: str = "") -> int:
         """記録の発話に話者を付け直し、ファイルを出力し直す。付けた名前は、いちばん長く重なる新しい番号に引き継ぐ。"""
         from .diarize import assign
 
-        old_names = rec.settings.get("speaker_names", {})
+        old_names = dict(rec.settings.get("speaker_names", {}))
+        me = rec.settings.get("me") or {}
+        if me.get("auto"):  # 自動で付けた自分の名前は引き継がず、声で判定し直す
+            old_names.pop(str(me["speaker"]), None)
         votes: Dict[int, Dict[str, float]] = {}
         new: Dict[str, Optional[int]] = {}
         for u in self.store.utterances(rec.id):
@@ -714,6 +787,10 @@ class Engine:
         names = {str(k): max(v, key=v.get) for k, v in votes.items()}
         settings = dict(rec.settings)
         settings["speaker_names"] = {k: n for k, n in names.items() if n}
+        if not me.get("off"):
+            settings.pop("me", None)
+        self.store.set_speaker_voices(rec.id, voices or {}, model)
+        self._name_me(settings, voices or {}, model)
         rec.settings = settings
         self.store.update_record(rec.id, settings_json=json.dumps(settings, ensure_ascii=False))
         self.writer.rewrite_all(rec.id)
@@ -787,8 +864,9 @@ class Engine:
                 blocks.append(b)
             turns = []
             if blocks and not stop.is_set():
-                turns = factory().process(np.concatenate(blocks), speakers, self.settings.diarize_threshold,
-                                          progress=progress, max_speakers=max_speakers)
+                diarizer = factory()
+                turns = diarizer.process(np.concatenate(blocks), speakers, self.settings.diarize_threshold,
+                                         progress=progress, max_speakers=max_speakers)
             if stop.is_set():
                 self.emit({**ev, "status": "cancelled"})
                 return
@@ -797,7 +875,7 @@ class Engine:
             rec = self.store.record(rid)
             rec.settings = {**rec.settings, "diarization": {"speakers": len({t.speaker for t in turns}),
                                                             "requested": speakers, "max": max_speakers}}
-            count = self._relabel(rec, turns)
+            count = self._relabel(rec, turns, getattr(diarizer, "voices", {}), getattr(diarizer, "voice_model", ""))
             self.emit({**ev, "status": "done", "count": count})
         except Exception as e:  # noqa: BLE001  失敗しても元の話者のまま残る
             diag.error(f"話者の分け直しに失敗: {type(e).__name__}: {e}")
@@ -965,6 +1043,8 @@ class Engine:
             "source_exists": bool(rec.source_path and Path(rec.source_path).is_file()),
             "diarization": rec.settings.get("diarization"),
             "speaker_names": rec.settings.get("speaker_names", {}),
+            "me": rec.settings.get("me"),
+            "voices": {str(v["speaker"]): round(v["seconds"], 1) for v in self.store.speaker_voices(rec.id)},
             "sections": [{
                 "idx": s["idx"], "t_start": s["t_start"], "t_end": s["t_end"],
                 "range": self.writer.section_range(rec, s["t_start"], s["t_end"]),
@@ -1134,6 +1214,14 @@ def _dispatch(engine: Engine, cmd: str, m: dict):
         return engine.cancel_regroup()
     if cmd == "rename_speakers":
         return engine.rename_speakers(m["record_id"], m.get("names") or {})
+    if cmd == "my_voice_state":
+        return engine.my_voice_state()
+    if cmd == "my_voice_add":
+        return engine.my_voice_add(m["record_id"], int(m["speaker"]))
+    if cmd == "my_voice_remove":
+        return engine.my_voice_remove(int(m["id"]))
+    if cmd == "my_voice_clear":
+        return engine.my_voice_clear()
     if cmd == "cancel_file":
         return engine.cancel_file(all=bool(m.get("all")))
     if cmd == "remove_queued":

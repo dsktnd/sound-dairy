@@ -741,7 +741,28 @@ function speakerEditor(d) {
   return el("div", { class: "speakers panel" },
     el("div", { class: "muted" }, `話者（${d.speakers.length} 人を検出）: 名前を付けると本文とファイルに反映します`),
     el("div", { class: "speaker-inputs" }, ...d.speakers.map((n, i) => el("label", {}, `話者${n}`, inputs[i])), save),
+    myVoiceLine(d),
     regroupLine(d));
+}
+
+// 話者の声を「自分」として登録する（次の録音から自動で名前が付く）
+function myVoiceLine(d) {
+  if (d.kind !== "file" || !["completed", "interrupted", "incomplete"].includes(d.status)) return null;
+  const known = d.speakers.filter((n) => (d.voices || {})[String(n)]);
+  const auto = d.me && d.me.auto ? el("div", { class: "muted", id: "me-auto" },
+    `話者${d.me.speaker} は、登録した声から自動で判定しました。違っていれば名前を直して「名前を保存」を押してください。`) : null;
+  if (!known.length)
+    return el("div", { class: "my-voice muted" }, "自分の声を登録するには、先に「話者を分け直す」を押してください。");
+  const select = el("select", { id: "me-speaker", "aria-label": "自分の話者" },
+    known.map((n) => el("option", { value: String(n) }, `話者${n}` + ((d.speaker_names || {})[String(n)] ? `（${d.speaker_names[String(n)]}）` : ""))));
+  if (d.me && d.me.speaker && known.includes(d.me.speaker)) select.value = String(d.me.speaker);
+  const add = el("button", { class: "small", id: "me-add", onclick: () => guarded(async () => {
+    const r = await api("my_voice_add", { record_id: d.id, speaker: Number(select.value) });
+    if (r.unlike) alert("登録しましたが、これまでに登録した声とあまり似ていません。別の人を選んでいないか確かめてください。\n\n間違えたときは「設定」の「自分の声」から消せます。");
+    else toast(`自分の声を登録しました。次の録音から「${r.name}」と自動で表示します`);
+    showRecord(d.id);
+  }) }, "この声を自分として登録");
+  return el("div", { class: "my-voice" }, auto, el("div", { class: "regroup-row" }, select, add));
 }
 
 // 処理済みの記録で、話者だけを分け直す（本文は変えない）
@@ -873,6 +894,8 @@ async function loadSettings() {
   $("set-import-pattern").value = (s.import_pattern || "").split("\n").join("; ");
   $("set-import-speakers").replaceChildren(...[...$("file-speakers").options].map((o) => el("option", { value: o.value }, o.textContent)));
   $("set-import-speakers").value = s.import_speakers || "auto";
+  $("set-my-name").value = s.my_name || "";
+  showMyVoices(await api("my_voice_state"));
   await loadImportState();
   let devices = { mic: [], pc: [] };
   try { devices = await api("devices"); } catch (e) { $("settings-msg").textContent = "入力機器の一覧を取得できません: " + e.message; }
@@ -895,7 +918,7 @@ $("settings-form").addEventListener("submit", async (ev) => {
       hallucination_filter: $("set-halluc").checked, hallucination_extra: lines("set-halluc-extra"),
       ja_asr: $("set-ja-asr").value, records_dir: $("set-records-dir").value.trim(),
       auto_import: $("set-auto-import").checked, import_pattern: $("set-import-pattern").value.trim(),
-      import_speakers: $("set-import-speakers").value,
+      import_speakers: $("set-import-speakers").value, my_name: $("set-my-name").value.trim(),
     } });
     $("set-records-dir").value = s.records_dir || "";
     $("records-path").textContent = s.records_path || "";
@@ -935,6 +958,19 @@ $("reset-records").addEventListener("click", () => {
   $("settings-msg").className = "muted";
   $("settings-msg").textContent = "「保存」を押すと、既定の保存先に戻します";
 });
+
+// --- 自分の声 ---
+function showMyVoices(st) {
+  $("my-voices").replaceChildren(...(st.voices.length ? st.voices.map((v) => el("li", {},
+    `${v.label}（${Math.round(v.seconds)} 秒、${v.created_at.slice(0, 10)} 登録） `,
+    el("button", { type: "button", class: "small", onclick: () => guarded(async () => showMyVoices(await api("my_voice_remove", { id: v.id }))) }, "消す")))
+    : [el("li", { class: "muted" }, "まだ登録していません")]));
+}
+$("my-voice-clear").addEventListener("click", () => guarded(async () => {
+  if (!confirm("登録した自分の声と、これまでの記録に保存した全員の声の特徴を削除します。\n\n本文と、付けた名前はそのまま残ります。もう一度登録するには、新しい録音を文字起こしするか「話者を分け直す」が必要です。\n\nよろしいですか？")) return;
+  showMyVoices(await api("my_voice_clear"));
+  toast("声の特徴をすべて削除しました");
+}));
 
 // --- 外部デバイスからの取り込み ------------------------------------------------------
 let importBarTimer;
